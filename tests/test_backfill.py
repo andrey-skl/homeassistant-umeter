@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.components.recorder.statistics import get_last_statistics
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
+
+from custom_components.umeter.const import STORAGE_KEY_PREFIX
 
 from custom_components.umeter import _async_backfill_once
 from custom_components.umeter.backfill import (
@@ -73,6 +77,12 @@ async def _wait_for_rows(
         await recorder.async_block_till_done()
         await asyncio.sleep(0.05)
     return await _rows(hass, statistic_id)
+
+
+async def _stored_marker(hass, entry) -> dict:
+    """Read back what the backfill recorded, if anything."""
+    store = Store(hass, 1, f"{STORAGE_KEY_PREFIX}.backfill.{entry.entry_id}")
+    return await store.async_load() or {}
 
 
 # --- the series itself -------------------------------------------------------
@@ -220,7 +230,7 @@ async def test_series_that_already_have_rows_are_left_alone(
     # Every series already had rows, so nothing was written even though the attempt
     # was meaningful.
     assert result.imported == {}
-    assert result.did_work is True
+    assert result.complete is True
     assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == before
 
 
@@ -247,11 +257,13 @@ async def test_unknown_series_key_is_skipped(hass, enable_custom_integrations) -
     assert find_entity_id(hass, entry, "not_a_sensor_key") is None
 
 
-async def test_a_no_op_attempt_is_not_recorded(hass, enable_custom_integrations) -> None:
-    """Nothing to examine must not count as done, or a backfill is lost forever."""
+async def test_a_pending_series_keeps_the_backfill_open(
+    hass, enable_custom_integrations
+) -> None:
+    """A series that could not be resolved must not finish the whole entry."""
     entry = await _setup(hass, make_snapshot())
 
-    nothing = BackfillResult(imported={}, considered=0)
+    nothing = BackfillResult(imported={}, pending=("gas_consumption",))
     with patch(
         "custom_components.umeter.async_backfill_statistics",
         AsyncMock(return_value=nothing),
@@ -276,11 +288,47 @@ async def test_an_unavailable_recorder_is_retried(hass, enable_custom_integratio
     assert backfill.await_count == 2
 
 
+async def test_a_transient_gas_failure_leaves_gas_pending(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """Gas history must not be written off because its first fetch failed.
+
+    The gas P4 call is allowed to fail and degrade to "no gas" for the live sensors.
+    The backfill has to keep that series open, or the gas history is never imported.
+    """
+    snapshot = replace(make_snapshot(with_gas=True), gas_payload=None, gas_total=None)
+    assert snapshot.address.has_gas is True
+
+    entry = await _setup(hass, snapshot)
+    electricity = await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
+    )
+    assert electricity, "electricity must still be imported"
+    assert await _rows(hass, "sensor.umeter_nl_gouda_gas_consumption") == []
+
+    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
+
+
+async def test_an_account_without_gas_settles(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """No gas meter is a resolved state, not an unfinished one."""
+    snapshot = make_snapshot()
+    assert snapshot.address.has_gas is False
+
+    entry = await _setup(hass, snapshot)
+    await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
+    )
+
+    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+
+
 async def test_a_completed_attempt_is_recorded(hass, enable_custom_integrations) -> None:
     """Once it examined series, a restart must not repeat the work."""
     entry = await _setup(hass, make_snapshot())
 
-    done = BackfillResult(imported={"sensor.x": 3}, considered=4)
+    done = BackfillResult(imported={"sensor.x": 3}, pending=())
     with patch(
         "custom_components.umeter.async_backfill_statistics",
         AsyncMock(return_value=done),

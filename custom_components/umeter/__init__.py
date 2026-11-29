@@ -78,10 +78,11 @@ async def _async_backfill_once(
         _LOGGER.exception("unexpected error while backfilling statistics")
         return
 
-    if not result.did_work:
-        # Nothing to examine, so nothing was decided: try again next start rather
-        # than recording an attempt that never happened.
-        _LOGGER.debug("no umeter series to examine yet, will retry on next start")
+    if not result.complete:
+        # Something could not be resolved yet - typically a transient gas or history
+        # fetch failure on the first poll. Leave the marker unset so the next start
+        # imports it, instead of finishing the entry without that series.
+        _LOGGER.debug("backfill unfinished, still pending: %s", ", ".join(result.pending))
         return
 
     await store.async_save(

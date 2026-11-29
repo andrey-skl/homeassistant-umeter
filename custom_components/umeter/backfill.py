@@ -108,19 +108,19 @@ SERIES: tuple[SeriesSpec, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class BackfillResult:
-    """What a backfill attempt did, and whether it found anything to attempt."""
+    """Which series were resolved, and which still need another attempt.
+
+    Per-series rather than per-entry on purpose: a transient gas failure on the very
+    first poll must not mark gas history as finished, or it is never imported.
+    """
 
     imported: dict[str, int]
-    considered: int
+    pending: tuple[str, ...] = ()
 
     @property
-    def did_work(self) -> bool:
-        """Whether series were actually examined, so the attempt can be recorded.
-
-        An install where no series could be examined should be retried on the next
-        start; one whose series were all already recorded is finished.
-        """
-        return self.considered > 0
+    def complete(self) -> bool:
+        """Whether every series is resolved: imported, already recorded, or absent."""
+        return not self.pending
 
 
 def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, Any]]:
@@ -212,16 +212,24 @@ async def async_backfill_statistics(
         raise StatisticsUnavailable("recorder is not running")
 
     imported: dict[str, int] = {}
-    considered = 0
+    pending: list[str] = []
     for spec in SERIES:
         entity_id = find_entity_id(hass, entry, spec.key)
         if entity_id is None:
-            _LOGGER.debug("no entity for series %s, skipping backfill", spec.key)
+            # The gas sensor only exists for an address that has a gas meter, so a
+            # missing gas entity is settled; anything else is worth retrying.
+            if not (spec.gas and not snapshot.address.has_gas):
+                pending.append(spec.key)
+            continue
+        if spec.gas and not snapshot.address.has_gas:
             continue
         payload = snapshot.gas_payload if spec.gas else snapshot.electricity_payload
         if payload is None:
+            # A transient gas/history fetch failure: leave it unfinished so a later
+            # start imports it instead of the entry being marked done without it.
+            pending.append(spec.key)
+            _LOGGER.debug("no payload for %s yet, will retry", spec.key)
             continue
-        considered += 1
         points = reading_series(payload, spec.counters)
         rows = build_statistics_rows(points)
         if not rows:
@@ -252,4 +260,4 @@ async def async_backfill_statistics(
             points[-1].end.isoformat(),
         )
 
-    return BackfillResult(imported=imported, considered=considered)
+    return BackfillResult(imported=imported, pending=tuple(pending))
