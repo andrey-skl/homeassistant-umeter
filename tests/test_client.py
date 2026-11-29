@@ -245,8 +245,7 @@ async def test_gas_is_extracted_when_the_api_exposes_a_counter() -> None:
         addresses[0],
         load_fixture("customer_gas.json"),
         load_fixture("p4.json"),
-        None,
-        gas_payload,
+        gas_p4_payload=gas_payload,
     )
     assert snapshot.gas_total == pytest.approx(3122.65)
     assert snapshot.gas_source == "p4:r180"
@@ -401,6 +400,36 @@ async def test_malformed_gas_payload_does_not_abort_the_electricity_update() -> 
     assert snapshot.gas_total is None
     assert snapshot.gas_source is None
     assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_build_snapshot_keeps_now_as_the_fifth_positional_argument() -> None:
+    """Existing callers pass ``now`` positionally; that must not change meaning.
+
+    ``gas_p4_payload`` was briefly inserted before ``now``, which would have parsed a
+    caller's timestamp as gas data and silently replaced the snapshot time with the
+    wall clock. It is now keyword-only and appended last.
+    """
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    stamp = datetime(2026, 9, 2, 10, 0, tzinfo=LOCAL_TZ)
+
+    snapshot = build_snapshot(
+        addresses[0], load_fixture("customer.json"), load_fixture("p4.json"), None, stamp
+    )
+
+    assert snapshot.fetched_at == stamp
+    assert snapshot.gas_total is None
+
+    with pytest.raises(TypeError):
+        # Sixth positional argument on purpose: gas_p4_payload is keyword-only, so
+        # no existing positional caller can be silently rebound.
+        build_snapshot(  # pyright: ignore[reportCallIssue]
+            addresses[0],
+            load_fixture("customer.json"),
+            load_fixture("p4.json"),
+            None,
+            stamp,
+            load_fixture("p4_gas.json"),
+        )
 
 
 async def test_empty_p4_response_is_an_error() -> None:

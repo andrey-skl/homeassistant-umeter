@@ -330,10 +330,16 @@ def build_snapshot(
     customer_payload: Any,
     p4_payload: Any,
     metering_point_payload: Any = None,
-    gas_p4_payload: Any = None,
     now: datetime | None = None,
+    *,
+    gas_p4_payload: Any = None,
 ) -> UmeterSnapshot:
-    """Combine the raw payloads into one snapshot."""
+    """Combine the raw payloads into one snapshot.
+
+    ``gas_p4_payload`` is keyword-only and appended last on purpose: it was briefly
+    inserted before ``now``, which would have fed a caller's positional timestamp
+    into the gas parser and replaced its snapshot time with the wall clock.
+    """
     now = now or datetime.now(LOCAL_TZ)
     periods = parse_p4_periods(p4_payload)
     readings = readings_from_p4(p4_payload)
@@ -599,7 +605,7 @@ class UmeterClient:
             customer,
             p4,
             metering_point,
-            gas_p4,
+            gas_p4_payload=gas_p4,
         )
         if snapshot.interval_count == 0 and snapshot.electricity_consumption_total is None:
             raise UmeterResponseError("P4 response contained no meter readings")
