@@ -16,8 +16,10 @@ from custom_components.umeter.const import STORAGE_KEY_PREFIX
 
 from custom_components.umeter import _async_backfill_once
 from custom_components.umeter.backfill import (
+    PUBLISHED_ATTR,
     SERIES,
     BackfillResult,
+    published_total,
     StatisticsUnavailable,
     async_backfill_statistics,
     build_statistics_rows,
@@ -167,6 +169,19 @@ def test_rows_are_top_of_the_hour() -> None:
 
 def test_no_points_produces_no_rows() -> None:
     assert build_statistics_rows(()) == []
+
+
+def test_every_series_declares_its_published_total() -> None:
+    """Without this mapping a series would silently never be backfilled."""
+    for spec in SERIES:
+        assert spec.key in PUBLISHED_ATTR, f"{spec.key} has no published attribute"
+
+
+def test_published_totals_match_the_snapshot_fields() -> None:
+    snapshot = make_snapshot(with_gas=True)
+    for key, attr in PUBLISHED_ATTR.items():
+        assert hasattr(snapshot, attr), f"{key} points at a missing attribute {attr}"
+        assert published_total(snapshot, key) is not None
 
 
 def test_every_series_maps_to_a_real_sensor() -> None:
@@ -322,6 +337,47 @@ async def test_an_account_without_gas_settles(
     )
 
     assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+
+
+async def test_a_corrected_total_is_not_backfilled(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """A monotonic correction makes the raw series disagree with the entity.
+
+    Importing the raw points would leave the statistics below the published state and
+    the recorder's next compile would count the difference again as consumption that
+    never happened, so that series is left alone instead.
+    """
+    raw = make_snapshot()
+    corrected = replace(raw, electricity_consumption_total=raw.electricity_consumption_total + 5.0)
+    assert published_total(corrected, "electricity_consumption") != pytest.approx(
+        published_total(raw, "electricity_consumption")
+    )
+
+    entry = await _setup(hass, corrected)
+    await hass.async_block_till_done()
+    await recorder_mock.async_block_till_done()
+
+    assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == []
+    result = await async_backfill_statistics(hass, entry, corrected)
+    assert "electricity_consumption" in result.pending
+    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
+
+
+async def test_an_unusable_payload_is_not_treated_as_done(
+    hass, enable_custom_integrations
+) -> None:
+    """A payload with no usable periods must be retried, not written off."""
+    snapshot = replace(make_snapshot(), electricity_payload={"beginReadings": {}})
+    entry = await _setup(hass, snapshot)
+    with patch(
+        "custom_components.umeter.backfill.get_instance"
+    ) as instance:
+        instance.return_value.is_running = True
+        result = await async_backfill_statistics(hass, entry, snapshot)
+
+    assert "electricity_consumption" in result.pending
+    assert result.complete is False
 
 
 async def test_a_completed_attempt_is_recorded(hass, enable_custom_integrations) -> None:

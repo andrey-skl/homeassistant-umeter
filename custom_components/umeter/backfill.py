@@ -185,6 +185,33 @@ def find_entity_id(hass: HomeAssistant, entry: ConfigEntry, key: str) -> str | N
     return None
 
 
+# Which snapshot attribute publishes the cumulative total for each series. Explicit
+# rather than derived: the sub-counters publish ``..._peak`` / ``..._off_peak`` while
+# the combined ones publish ``..._total``. A test asserts this covers every series.
+PUBLISHED_ATTR: dict[str, str] = {
+    "electricity_consumption": "electricity_consumption_total",
+    "electricity_consumption_peak": "electricity_consumption_peak",
+    "electricity_consumption_off_peak": "electricity_consumption_off_peak",
+    "electricity_return": "electricity_return_total",
+    "electricity_return_peak": "electricity_return_peak",
+    "electricity_return_off_peak": "electricity_return_off_peak",
+    "gas_consumption": "gas_total",
+}
+
+
+def published_total(snapshot: UmeterSnapshot, key: str) -> float | None:
+    """The cumulative total the sensor actually publishes for a series.
+
+    This can differ from what the raw payload rebuilds: the coordinator keeps totals
+    monotonic across restarts and grid-operator corrections, so the published value
+    may exceed the raw one. Backfilling raw points then would leave the imported
+    state below what the entity reports, and the recorder's next compile would count
+    the difference again as consumption that never happened.
+    """
+    attr = PUBLISHED_ATTR.get(key)
+    return getattr(snapshot, attr, None) if attr else None
+
+
 async def _has_statistics(hass: HomeAssistant, statistic_id: str) -> bool:
     """Whether the statistic already has rows, i.e. has been recorded before."""
     try:
@@ -233,6 +260,28 @@ async def async_backfill_statistics(
         points = reading_series(payload, spec.counters)
         rows = build_statistics_rows(points)
         if not rows:
+            # The payload parsed but carries no usable periods. That is not an
+            # answer, it is a payload we could not use, so retry it later.
+            pending.append(spec.key)
+            _LOGGER.debug("no usable periods in %s payload yet, will retry", spec.key)
+            continue
+
+        expected = published_total(snapshot, spec.key)
+        if (
+            expected is None
+            or abs(points[-1].state - expected) > 0.001
+        ):
+            # A monotonic correction (or a stale payload) means the raw series no
+            # longer agrees with what the entity publishes. Importing it would put
+            # the statistics below the entity state and double count the difference,
+            # so leave this series alone.
+            pending.append(spec.key)
+            _LOGGER.debug(
+                "series %s rebuilds to %s but %s is published; not backfilling it",
+                spec.key,
+                points[-1].state,
+                expected,
+            )
             continue
         if await _has_statistics(hass, entity_id):
             _LOGGER.debug("statistics for %s already exist, not importing", entity_id)
@@ -259,5 +308,12 @@ async def async_backfill_statistics(
             entity_id,
             points[-1].end.isoformat(),
         )
+
+    if imported:
+        # async_import_statistics only enqueues the work; wait for the recorder to
+        # commit it before the caller records the backfill as done. Otherwise a queue
+        # or database failure between the two leaves a marker with no history behind
+        # it, and the marker is what stops a retry.
+        await recorder.async_block_till_done()
 
     return BackfillResult(imported=imported, pending=tuple(pending))
