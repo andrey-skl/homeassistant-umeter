@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
@@ -145,6 +145,13 @@ def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, An
 
     first = points[0]
     baseline_start = first.start.replace(minute=0, second=0, microsecond=0)
+
+    # If the first period ends inside the baseline hour, that hour cannot hold both the
+    # zero anchor and the period's own usage. Move the anchor an hour back instead of
+    # dropping the period: otherwise its consumption is attributed to a later hour.
+    if any(bucket <= baseline_start for bucket in hourly):
+        baseline_start -= timedelta(hours=1)
+
     rows: list[dict[str, Any]] = [
         {
             "start": baseline_start,
@@ -155,9 +162,6 @@ def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, An
     for bucket in sorted(hourly):
         point = hourly[bucket]
         if bucket <= baseline_start:
-            # The baseline row owns this hour. A period that ends inside it cannot
-            # also be a row of its own, and its consumption is already inside the
-            # baseline's reading, so it simply stays out of the chart.
             continue
         rows.append({"start": bucket, "state": point.state, "sum": point.consumed})
 
@@ -243,12 +247,21 @@ async def async_backfill_statistics(
     for spec in SERIES:
         entity_id = find_entity_id(hass, entry, spec.key)
         if entity_id is None:
-            # The gas sensor only exists for an address that has a gas meter, so a
-            # missing gas entity is settled; anything else is worth retrying.
-            if not (spec.gas and not snapshot.address.has_gas):
-                pending.append(spec.key)
+            # A sensor that does not exist for this account is settled: the return
+            # sensors are only created when the meter reports production, and the gas
+            # sensor only when the address has a gas meter. A missing entity that
+            # *should* exist is worth retrying.
+            if published_total(snapshot, spec.key) is None:
+                continue
+            pending.append(spec.key)
+            _LOGGER.debug("no entity for %s but a total is published, will retry", spec.key)
             continue
         if spec.gas and not snapshot.address.has_gas:
+            continue
+        if await _has_statistics(hass, entity_id):
+            # Already recorded. Checked before the payload, so an install that has
+            # history is finished even when this poll's payload cannot be used.
+            _LOGGER.debug("statistics for %s already exist, not importing", entity_id)
             continue
         payload = snapshot.gas_payload if spec.gas else snapshot.electricity_payload
         if payload is None:
@@ -283,10 +296,6 @@ async def async_backfill_statistics(
                 expected,
             )
             continue
-        if await _has_statistics(hass, entity_id):
-            _LOGGER.debug("statistics for %s already exist, not importing", entity_id)
-            continue
-
         async_import_statistics(
             hass,
             {

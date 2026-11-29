@@ -171,6 +171,29 @@ def test_no_points_produces_no_rows() -> None:
     assert build_statistics_rows(()) == []
 
 
+def test_first_hour_usage_is_not_moved_to_a_later_hour() -> None:
+    """The baseline hour must not swallow the first period's own consumption.
+
+    With sub-hourly data the first period ends inside the baseline hour. Dropping it
+    would attribute its kWh to whatever hour comes next.
+    """
+    points = reading_series(make_snapshot().electricity_payload, ("r181", "r182"))
+    rows = build_statistics_rows(points)
+
+    first_period_bucket = points[0].end.replace(minute=0, second=0, microsecond=0)
+    assert rows[1]["start"] == first_period_bucket, "first period keeps its own hour"
+    # That hour's row carries the cumulative total through its last period, since
+    # periods inside one hour fold together.
+    in_first_hour = [
+        point
+        for point in points
+        if point.end.replace(minute=0, second=0, microsecond=0) == first_period_bucket
+    ]
+    assert rows[1]["sum"] == pytest.approx(in_first_hour[-1].consumed)
+    assert rows[1]["sum"] > 0, "its usage must survive"
+    assert rows[0]["start"] < rows[1]["start"], "the anchor sits before it"
+
+
 def test_every_series_declares_its_published_total() -> None:
     """Without this mapping a series would silently never be backfilled."""
     for spec in SERIES:
@@ -364,15 +387,65 @@ async def test_a_corrected_total_is_not_backfilled(
     assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
 
 
+async def test_absent_return_sensors_settle(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """A meter that reports no production has no return entities - that is settled.
+
+    Otherwise the entry would retry forever on series whose sensor cannot exist.
+    """
+    snapshot = replace(
+        make_snapshot(),
+        electricity_return_total=None,
+        electricity_return_peak=None,
+        electricity_return_off_peak=None,
+    )
+    assert published_total(snapshot, "electricity_return") is None
+
+    entry = await _setup(hass, snapshot)
+    await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
+    )
+
+    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+
+
+async def test_existing_statistics_settle_before_payload_checks(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """An install that already has history is finished, whatever this poll returned.
+
+    Checking the payload first made a corrected total retry forever on an install
+    whose statistics were already recorded.
+    """
+    entry = await _setup(hass, make_snapshot())
+    await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
+    )
+
+    corrected = replace(
+        make_snapshot(),
+        electricity_consumption_total=make_snapshot().electricity_consumption_total + 5.0,
+    )
+    result = await async_backfill_statistics(hass, entry, corrected)
+
+    assert "electricity_consumption" not in result.pending
+    assert result.complete is True
+
+
 async def test_an_unusable_payload_is_not_treated_as_done(
     hass, enable_custom_integrations
 ) -> None:
     """A payload with no usable periods must be retried, not written off."""
     snapshot = replace(make_snapshot(), electricity_payload={"beginReadings": {}})
     entry = await _setup(hass, snapshot)
-    with patch(
-        "custom_components.umeter.backfill.get_instance"
-    ) as instance:
+    with (
+        patch("custom_components.umeter.backfill.get_instance") as instance,
+        patch(
+            "custom_components.umeter.backfill._has_statistics",
+            AsyncMock(return_value=False),
+        ),
+    ):
         instance.return_value.is_running = True
         result = await async_backfill_statistics(hass, entry, snapshot)
 
