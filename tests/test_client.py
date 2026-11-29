@@ -350,6 +350,59 @@ async def test_a_failing_gas_fetch_does_not_break_the_electricity_poll() -> None
     assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
 
 
+async def test_gas_is_polled_when_the_entry_only_knows_the_electricity_ean() -> None:
+    """The config entry persists only CONF_EAN, so the gas EAN must come from the API.
+
+    coordinator.py rebuilds UmeterAddress(account_id, ean) from entry data on every
+    start, which leaves gas_ean None. Gating the gas request on that address meant
+    gas never ran in Home Assistant after setup or reload.
+    """
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(200, load_fixture("p4_gas.json")),
+    )
+    client = make_client(session)
+    # Exactly what the coordinator passes in: no gas EAN, no tariffs.
+    stored_address = UmeterAddress(account_id="account-1", ean="871687120000000001")
+    assert stored_address.gas_ean is None
+
+    snapshot = await client.async_fetch_snapshot(
+        stored_address, lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    p4_calls = session.calls_to("/api/P4/")
+    assert len(p4_calls) == 2
+    assert p4_calls[1]["url"].endswith("/871687130000000009/20260826/20260902")
+    assert snapshot.gas_total == pytest.approx(3122.65)
+    # The live address also carries the tariffs the entry never stored.
+    assert snapshot.address.price_peak == pytest.approx(0.26119)
+    assert snapshot.address.price_off_peak == pytest.approx(0.20976)
+
+
+async def test_malformed_gas_payload_does_not_abort_the_electricity_update() -> None:
+    """An unusable gas response means 'no gas', never a failed poll."""
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(200, []),  # gas endpoint answers 200 with an unusable body
+    )
+    client = make_client(session)
+    _, addresses = parse_customer(load_fixture("customer_gas.json"))
+
+    snapshot = await client.async_fetch_snapshot(
+        addresses[0], lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    assert snapshot.gas_total is None
+    assert snapshot.gas_source is None
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
 async def test_empty_p4_response_is_an_error() -> None:
     session = FakeSession(
         token_response(),

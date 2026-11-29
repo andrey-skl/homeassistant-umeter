@@ -306,6 +306,25 @@ def gas_end_reading(payload: Any) -> float | None:
     return _as_float(end.get(GAS_COUNTER_KEY))
 
 
+def select_address(customer_payload: Any, ean: str) -> UmeterAddress | None:
+    """Return the live address for ``ean`` from a customer payload.
+
+    The config entry only persists the electricity EAN, so an address rebuilt
+    from it carries no gas EAN and no tariffs. Every poll fetches the customer
+    payload anyway, so the address used for the poll is taken from there: that
+    is the only place gEan, pricePeak and priceOffPeak actually live, and it
+    stays correct when the portal changes without a reload.
+    """
+    try:
+        _, addresses = parse_customer(customer_payload)
+    except UmeterError:
+        return None
+    for candidate in addresses:
+        if candidate.ean == ean:
+            return candidate
+    return None
+
+
 def build_snapshot(
     address: UmeterAddress,
     customer_payload: Any,
@@ -325,7 +344,13 @@ def build_snapshot(
     gas_total = None
     gas_source = None
     if gas_p4_payload is not None:
-        gas_total = gas_readings_from_p4(gas_p4_payload).total
+        # Gas parsing must never abort the electricity update: an unusable gas
+        # payload means "no gas this poll", not "the whole poll failed".
+        try:
+            gas_total = gas_readings_from_p4(gas_p4_payload).total
+        except UmeterError as err:
+            _LOGGER.debug("ignoring unreadable gas payload: %s", err)
+            gas_total = None
         if gas_total is not None:
             gas_source = f"p4:{GAS_COUNTER_KEY}"
 
@@ -552,20 +577,25 @@ class UmeterClient:
         customer = await self.async_get_customer()
         today = today or datetime.now(LOCAL_TZ).date()
         start = today - timedelta(days=max(lookback_days, 5) - 1)
-        p4 = await self.async_get_p4(address.ean, start, today)
-        metering_point = await self.async_get_last_day_requests(address.ean)
+
+        # The address rebuilt from the config entry carries only the electricity
+        # EAN, so the gas EAN and the tariffs have to come from the live payload.
+        live_address = select_address(customer, address.ean) or address
+
+        p4 = await self.async_get_p4(live_address.ean, start, today)
+        metering_point = await self.async_get_last_day_requests(live_address.ean)
 
         # Gas is a second metering point on the same address. A failure here must
         # never take down the electricity poll.
         gas_p4: Any = None
-        if address.gas_ean:
+        if live_address.gas_ean:
             try:
-                gas_p4 = await self.async_get_p4(address.gas_ean, start, today)
+                gas_p4 = await self.async_get_p4(live_address.gas_ean, start, today)
             except (UmeterError, aiohttp.ClientError) as err:
-                _LOGGER.debug("gas readings unavailable for %s: %s", address.label, err)
+                _LOGGER.debug("gas readings unavailable for %s: %s", live_address.label, err)
 
         snapshot = build_snapshot(
-            address,
+            live_address,
             customer,
             p4,
             metering_point,
