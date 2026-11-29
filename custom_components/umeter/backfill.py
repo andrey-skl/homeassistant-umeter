@@ -1,0 +1,228 @@
+"""Import the history umeter.nl already has into long-term statistics.
+
+A fresh install leaves the Energy dashboard empty for the days before the sensor
+existed, because Home Assistant statistics begin at entity creation and a sensor
+cannot fill in its own past. The API, however, returns a window of daily periods
+(8 days are requested, about 7 come back) and those periods carry real per-day
+deltas.
+
+So on first setup this module rebuilds one statistics row per period and imports
+it against the existing entities. Home Assistant supports importing into an
+entity-backed statistic id through
+``homeassistant.components.recorder.statistics.async_import_statistics``: the
+statistic_id must be a valid entity_id and the metadata source must be
+``recorder``.
+
+Only the first setup does this, and only for series that have no rows yet —
+re-importing on every restart would keep overwriting the recorder's own work.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.const import DOMAIN as RECORDER_DOMAIN
+from homeassistant.components.recorder.models import StatisticMeanType
+from homeassistant.components.recorder.statistics import (
+    async_import_statistics,
+    get_last_statistics,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
+
+from .client import ReadingPoint, UmeterSnapshot, reading_series
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class StatisticsUnavailable(Exception):
+    """The recorder cannot take an import right now; retry on the next start."""
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesSpec:
+    """Which counters feed which sensor, and in which unit."""
+
+    key: str
+    counters: tuple[str, ...]
+    unit_of_measurement: str
+    unit_class: str
+    gas: bool = False
+
+
+# Keys must match the sensor description keys in sensor.py; a test asserts that.
+SERIES: tuple[SeriesSpec, ...] = (
+    SeriesSpec(
+        key="electricity_consumption",
+        counters=("r181", "r182"),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="electricity_consumption_peak",
+        counters=("r182",),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="electricity_consumption_off_peak",
+        counters=("r181",),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="electricity_return",
+        counters=("r281", "r282"),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="electricity_return_peak",
+        counters=("r282",),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="electricity_return_off_peak",
+        counters=("r281",),
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class=EnergyConverter.UNIT_CLASS,
+    ),
+    SeriesSpec(
+        key="gas_consumption",
+        counters=("r180",),
+        unit_of_measurement=UnitOfVolume.CUBIC_METERS,
+        unit_class=VolumeConverter.UNIT_CLASS,
+        gas=True,
+    ),
+)
+
+
+def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, Any]]:
+    """Turn a reading series into hourly statistics rows, with a zero baseline.
+
+    Home Assistant requires every statistics timestamp to be the top of an hour, so
+    sub-hourly periods (the API answers with 15-minute rows for short windows) are
+    folded into their hour: the last point in the hour wins, since it carries the
+    cumulative state and total at that hour's end.
+
+    The baseline row at the window start is what makes the first period visible: the
+    dashboard shows usage as the difference between consecutive sums, so a series
+    starting at a real value has nothing to be measured against.
+    """
+    if not points:
+        return []
+
+    hourly: dict[datetime, ReadingPoint] = {}
+    for point in points:
+        bucket = point.end.replace(minute=0, second=0, microsecond=0)
+        hourly[bucket] = point  # later points in the same hour supersede earlier
+
+    first = points[0]
+    baseline_start = first.start.replace(minute=0, second=0, microsecond=0)
+    rows: list[dict[str, Any]] = [
+        {
+            "start": baseline_start,
+            "state": round(first.state - first.consumed, 3),
+            "sum": 0.0,
+        }
+    ]
+    for bucket in sorted(hourly):
+        point = hourly[bucket]
+        if bucket <= baseline_start:
+            # The baseline row owns this hour. A period that ends inside it cannot
+            # also be a row of its own, and its consumption is already inside the
+            # baseline's reading, so it simply stays out of the chart.
+            continue
+        rows.append({"start": bucket, "state": point.state, "sum": point.consumed})
+    return rows
+
+
+def find_entity_id(hass: HomeAssistant, entry: ConfigEntry, key: str) -> str | None:
+    """Resolve a sensor's entity id from the registry by its unique_id.
+
+    Entity ids are generated from the device name, so they cannot be derived from
+    the description key; the registry is the authority.
+    """
+    registry = er.async_get(hass)
+    suffix = f"_{key}"
+    for item in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if item.domain == "sensor" and (item.unique_id or "").endswith(suffix):
+            return item.entity_id
+    return None
+
+
+async def _has_statistics(hass: HomeAssistant, statistic_id: str) -> bool:
+    """Whether the statistic already has rows, i.e. has been recorded before."""
+    try:
+        last = await hass.async_add_executor_job(
+            get_last_statistics, hass, 1, statistic_id, False, {"state"}
+        )
+    except Exception as err:  # recorder not ready, database busy, ...
+        raise StatisticsUnavailable(str(err)) from err
+    return bool(last.get(statistic_id))
+
+
+async def async_backfill_statistics(
+    hass: HomeAssistant, entry: ConfigEntry, snapshot: UmeterSnapshot
+) -> dict[str, int]:
+    """Import every returned period for each series that has no history yet.
+
+    Returns ``{statistic_id: rows_imported}``. Raises ``StatisticsUnavailable``
+    when the recorder cannot accept an import, so the caller can retry on a later
+    start rather than marking the work done.
+    """
+    try:
+        recorder = get_instance(hass)
+    except KeyError as err:
+        raise StatisticsUnavailable("recorder is not set up") from err
+    if not recorder.is_running:
+        raise StatisticsUnavailable("recorder is not running")
+
+    imported: dict[str, int] = {}
+    for spec in SERIES:
+        entity_id = find_entity_id(hass, entry, spec.key)
+        if entity_id is None:
+            _LOGGER.debug("no entity for series %s, skipping backfill", spec.key)
+            continue
+        payload = snapshot.gas_payload if spec.gas else snapshot.electricity_payload
+        if payload is None:
+            continue
+        points = reading_series(payload, spec.counters)
+        rows = build_statistics_rows(points)
+        if not rows:
+            continue
+        if await _has_statistics(hass, entity_id):
+            _LOGGER.debug("statistics for %s already exist, not importing", entity_id)
+            continue
+
+        async_import_statistics(
+            hass,
+            {
+                "statistic_id": entity_id,
+                "source": RECORDER_DOMAIN,
+                "name": None,
+                "unit_of_measurement": spec.unit_of_measurement,
+                "unit_class": spec.unit_class,
+                "has_mean": False,
+                "has_sum": True,
+                "mean_type": StatisticMeanType.NONE,
+            },
+            rows,
+        )
+        imported[entity_id] = len(rows)
+        _LOGGER.info(
+            "Imported %s history rows for %s through %s",
+            len(rows),
+            entity_id,
+            points[-1].end.isoformat(),
+        )
+
+    return imported

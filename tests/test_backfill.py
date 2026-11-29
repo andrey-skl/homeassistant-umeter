@@ -1,0 +1,242 @@
+"""Backfill tests: the history the API returns becomes long-term statistics."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from homeassistant.components.recorder.statistics import get_last_statistics
+
+from custom_components.umeter import _async_backfill_once
+from custom_components.umeter.backfill import (
+    SERIES,
+    StatisticsUnavailable,
+    async_backfill_statistics,
+    build_statistics_rows,
+    find_entity_id,
+)
+from custom_components.umeter.client import parse_customer, reading_series
+from custom_components.umeter.const import DOMAIN
+from custom_components.umeter.sensor import SENSOR_DESCRIPTIONS
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from .helpers import entry_data, load_fixture, make_snapshot
+
+FETCH = "custom_components.umeter.UmeterClient.async_fetch_snapshot"
+
+
+def _entry() -> MockConfigEntry:
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="umeter.nl Gouda",
+        unique_id="0a1b2c3d-1111-2222-3333-444455556666",
+        data=entry_data(),
+        options={},
+    )
+
+
+async def _setup(hass, snapshot) -> MockConfigEntry:
+    entry = _entry()
+    entry.add_to_hass(hass)
+    with patch(FETCH, AsyncMock(return_value=snapshot)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+async def _rows(hass, statistic_id: str) -> list[dict]:
+    stats = await hass.async_add_executor_job(
+        get_last_statistics, hass, 50, statistic_id, False, {"state", "sum"}
+    )
+    # The recorder hands these back newest-first; history reads oldest-first.
+    return sorted(stats.get(statistic_id, []), key=lambda row: row["start"])
+
+
+async def _wait_for_rows(
+    hass, recorder, statistic_id: str, timeout: float = 5.0
+) -> list[dict]:
+    """Wait for the background backfill to land its rows.
+
+    The backfill runs as a background task whose first step is a Store read, so
+    block_till_done alone can return before the import has even been queued.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rows = await _rows(hass, statistic_id)
+        if rows:
+            return rows
+        await hass.async_block_till_done()
+        await recorder.async_block_till_done()
+        await asyncio.sleep(0.05)
+    return await _rows(hass, statistic_id)
+
+
+# --- the series itself -------------------------------------------------------
+
+
+def test_series_last_point_matches_what_the_sensor_publishes() -> None:
+    """The backfilled series must agree with the entity's own cumulative total.
+
+    Two independent code paths: readings_from_p4 derives the published total, and
+    reading_series rebuilds the per-period points. If they disagree the dashboard
+    would show a jump at install.
+    """
+    snapshot = make_snapshot()
+    points = reading_series(snapshot.electricity_payload, ("r181", "r182"))
+
+    assert points, "fixture must contain periods"
+    assert points[-1].state == pytest.approx(snapshot.electricity_consumption_total)
+    # The window start reading is the published total minus every delta.
+    assert points[0].state - points[0].consumed == pytest.approx(
+        points[-1].state - points[-1].consumed
+    )
+    # Deltas accumulate monotonically.
+    assert [p.consumed for p in points] == sorted(p.consumed for p in points)
+
+
+def test_gas_series_matches_the_gas_total() -> None:
+    snapshot = make_snapshot(with_gas=True)
+    points = reading_series(snapshot.gas_payload, ("r180",))
+
+    assert points
+    assert points[-1].state == pytest.approx(snapshot.gas_total)
+
+
+def test_rows_start_with_a_zero_baseline() -> None:
+    """Without a baseline the first period has nothing to be measured against."""
+    snapshot = make_snapshot()
+    points = reading_series(snapshot.electricity_payload, ("r181", "r182"))
+    rows = build_statistics_rows(points)
+
+    assert rows[0]["sum"] == 0.0
+    assert rows[0]["state"] == pytest.approx(points[0].state - points[0].consumed)
+    # Every later row is cumulative and strictly after the baseline.
+    starts = [row["start"] for row in rows]
+    assert starts == sorted(starts)
+    assert len(set(starts)) == len(starts), "one row per hour"
+    for row in rows[1:]:
+        assert row["start"] > rows[0]["start"]
+        assert row["sum"] > rows[0]["sum"]
+    assert rows[-1]["sum"] == pytest.approx(points[-1].consumed)
+    assert rows[-1]["state"] == pytest.approx(points[-1].state)
+
+
+def test_sub_hourly_periods_are_folded_into_their_hour() -> None:
+    """The API returns 15-minute rows for short windows; statistics are hourly."""
+    snapshot = make_snapshot()
+    points = reading_series(snapshot.electricity_payload, ("r181", "r182"))
+    assert any(point.end.minute for point in points), "fixture is sub-hourly"
+
+    rows = build_statistics_rows(points)
+
+    assert len(rows) < len(points) + 1, "periods must have been folded together"
+    hourly = [row["start"] for row in rows]
+    assert len(set(hourly)) == len(hourly)
+    # The last row carries the last period's cumulative values, whichever period
+    # within that hour it was.
+    assert rows[-1]["state"] == pytest.approx(points[-1].state)
+    assert rows[-1]["sum"] == pytest.approx(points[-1].consumed)
+
+
+def test_rows_are_top_of_the_hour() -> None:
+    """The recorder rejects anything else, so this must hold for real payloads."""
+    rows = build_statistics_rows(
+        reading_series(make_snapshot().electricity_payload, ("r181", "r182"))
+    )
+
+    for row in rows:
+        assert row["start"].minute == 0
+        assert row["start"].second == 0
+        assert row["start"].microsecond == 0
+        assert row["start"].tzinfo is not None
+
+
+def test_no_points_produces_no_rows() -> None:
+    assert build_statistics_rows(()) == []
+
+
+def test_every_series_maps_to_a_real_sensor() -> None:
+    """Guards against a series key drifting away from its sensor description."""
+    keys = {description.key for description in SENSOR_DESCRIPTIONS}
+    for spec in SERIES:
+        assert spec.key in keys, f"{spec.key} has no sensor"
+
+
+# --- the import --------------------------------------------------------------
+
+
+async def test_first_setup_imports_the_available_history(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """The reason this exists: days before install must not stay empty."""
+    await _setup(hass, make_snapshot(with_gas=True))
+
+    electricity = await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
+    )
+    assert len(electricity) >= 2, "expected one baseline plus at least one period"
+    assert electricity[0]["sum"] == pytest.approx(0.0)
+    assert electricity[-1]["sum"] > 0, "consumed history must be non-zero"
+    assert electricity[-1]["state"] == pytest.approx(10898.55)
+
+    gas = await _wait_for_rows(
+        hass, recorder_mock, "sensor.umeter_nl_gouda_gas_consumption"
+    )
+    assert gas, "gas history must be imported too"
+    assert gas[-1]["state"] == pytest.approx(3122.65)
+
+
+async def test_a_second_setup_does_not_import_again(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """Re-importing on every restart would keep rewriting the recorder's work."""
+    entry = await _setup(hass, make_snapshot(with_gas=True))
+    await recorder_mock.async_block_till_done()
+    first = await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption")
+    assert first
+
+    # Same entry set up again, which is what a restart does.
+    await _async_backfill_once(hass, entry, entry.runtime_data)
+    await recorder_mock.async_block_till_done()
+
+    assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == first
+
+
+async def test_series_that_already_have_rows_are_left_alone(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """The guard that makes a retry safe: existing rows win over a re-import."""
+    entry = await _setup(hass, make_snapshot(with_gas=True))
+    await recorder_mock.async_block_till_done()
+    before = await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption")
+
+    imported = await async_backfill_statistics(hass, entry, make_snapshot(with_gas=True))
+    await recorder_mock.async_block_till_done()
+
+    assert imported == {}
+    assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == before
+
+
+async def test_setup_survives_a_missing_recorder(hass, enable_custom_integrations) -> None:
+    """No recorder is a reason to skip, never a reason to fail the entry."""
+    entry = await _setup(hass, make_snapshot(with_gas=True))
+
+    assert entry.state.name == "LOADED"
+
+
+async def test_unavailable_recorder_is_reported_as_retryable(
+    hass, enable_custom_integrations
+) -> None:
+    entry = await _setup(hass, make_snapshot())
+    _, addresses = parse_customer(load_fixture("customer.json"))
+
+    with pytest.raises(StatisticsUnavailable):
+        await async_backfill_statistics(hass, entry, make_snapshot())
+
+
+async def test_unknown_series_key_is_skipped(hass, enable_custom_integrations) -> None:
+    entry = await _setup(hass, make_snapshot())
+
+    assert find_entity_id(hass, entry, "not_a_sensor_key") is None
