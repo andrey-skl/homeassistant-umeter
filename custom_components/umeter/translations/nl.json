@@ -1,0 +1,74 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Verbinden met umeter.nl",
+        "description": "Log in met het account dat je op app.umeter.nl gebruikt. De inloggegevens worden in de configuratie-entry bewaard en alleen gebruikt om tijdens runtime in te loggen.",
+        "data": {
+          "username": "E-mailadres",
+          "password": "Wachtwoord"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Opnieuw inloggen",
+        "description": "umeter.nl accepteert de bewaarde inloggegevens van {username} niet meer. Vul het huidige wachtwoord in.",
+        "data": {
+          "password": "Wachtwoord"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "umeter.nl heeft het e-mailadres of wachtwoord geweigerd.",
+      "cannot_connect": "umeter.nl is niet bereikbaar. Controleer de verbinding en probeer het opnieuw.",
+      "no_meters": "Dit account heeft geen elektriciteitsmeter met een EAN.",
+      "unknown": "Onverwachte fout; zie het Home Assistant-logboek voor details."
+    },
+    "abort": {
+      "already_configured": "Dit umeter.nl-account is al geconfigureerd.",
+      "reauth_successful": "Opnieuw inloggen is gelukt.",
+      "wrong_account": "De inloggegevens horen bij een ander umeter.nl-account."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "umeter.nl-opties",
+        "description": "umeter.nl ontvangt ongeveer één keer per dag nieuwe meterstanden van de netbeheerder; vaker dan eens per uur pollen levert zelden nieuwe data op.",
+        "data": {
+          "scan_interval": "Poll-interval (minuten)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "electricity_consumption": {
+        "name": "Elektriciteitsverbruik"
+      },
+      "electricity_consumption_peak": {
+        "name": "Elektriciteitsverbruik normaal"
+      },
+      "electricity_consumption_off_peak": {
+        "name": "Elektriciteitsverbruik dal"
+      },
+      "electricity_return": {
+        "name": "Elektriciteit teruglevering"
+      },
+      "electricity_return_peak": {
+        "name": "Elektriciteit teruglevering normaal"
+      },
+      "electricity_return_off_peak": {
+        "name": "Elektriciteit teruglevering dal"
+      },
+      "gas_consumption": {
+        "name": "Gasverbruik"
+      },
+      "tariff_peak": {
+        "name": "Normaaltarief"
+      },
+      "tariff_off_peak": {
+        "name": "Daltarief"
+      }
+    }
+  }
+}

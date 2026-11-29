@@ -1,0 +1,74 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to umeter.nl",
+        "description": "Sign in with the account you use on app.umeter.nl. The credentials are stored in the config entry and only used to log in at runtime.",
+        "data": {
+          "username": "E-mail address",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "umeter.nl no longer accepts the stored credentials for {username}. Enter the current password.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "umeter.nl rejected the e-mail address or password.",
+      "cannot_connect": "Could not reach umeter.nl. Check the connection and try again.",
+      "no_meters": "This account has no electricity meter with an EAN attached.",
+      "unknown": "Unexpected error; see the Home Assistant log for details."
+    },
+    "abort": {
+      "already_configured": "This umeter.nl account is already configured.",
+      "reauth_successful": "Sign in again succeeded.",
+      "wrong_account": "The credentials belong to a different umeter.nl account."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "umeter.nl options",
+        "description": "umeter.nl receives new meter readings from the grid operator about once a day, so polling more often than once an hour rarely reveals new data.",
+        "data": {
+          "scan_interval": "Poll interval (minutes)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "electricity_consumption": {
+        "name": "Electricity consumption"
+      },
+      "electricity_consumption_peak": {
+        "name": "Electricity consumption peak"
+      },
+      "electricity_consumption_off_peak": {
+        "name": "Electricity consumption off-peak"
+      },
+      "electricity_return": {
+        "name": "Electricity return"
+      },
+      "electricity_return_peak": {
+        "name": "Electricity return peak"
+      },
+      "electricity_return_off_peak": {
+        "name": "Electricity return off-peak"
+      },
+      "gas_consumption": {
+        "name": "Gas consumption"
+      },
+      "tariff_peak": {
+        "name": "Peak tariff"
+      },
+      "tariff_off_peak": {
+        "name": "Off-peak tariff"
+      }
+    }
+  }
+}

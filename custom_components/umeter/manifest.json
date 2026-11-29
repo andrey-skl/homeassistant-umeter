@@ -1,0 +1,17 @@
+{
+  "domain": "umeter",
+  "name": "umeter.nl",
+  "codeowners": [
+    "@andrey-skl"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/andrey-skl/homeassistant-umeter",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/andrey-skl/homeassistant-umeter/issues",
+  "loggers": [
+    "custom_components.umeter"
+  ],
+  "requirements": [],
+  "version": "0.1.0"
+}
