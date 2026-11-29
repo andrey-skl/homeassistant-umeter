@@ -47,7 +47,7 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-USER_AGENT = "homeassistant-umeter/0.2.0"
+USER_AGENT = "homeassistant-umeter/0.3.0"
 LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
 
 # Refresh the token a minute before it expires.
@@ -170,6 +170,12 @@ class UmeterSnapshot:
     gas_total: float | None = None
     gas_source: str | None = None
 
+    # The raw P4 payloads, kept so a first-setup backfill can rebuild the
+    # per-period series without a second fetch. Diagnostics publish explicit
+    # fields, so these are never dumped as-is.
+    electricity_payload: Any = None
+    gas_payload: Any = None
+
 
 @dataclass(slots=True, frozen=True)
 class MeterReading:
@@ -253,6 +259,67 @@ def parse_p4_periods(payload: Any) -> list[Mapping[str, Any]]:
     if not isinstance(periods, list):
         return []
     return [period for period in periods if isinstance(period, Mapping)]
+
+
+@dataclass(slots=True, frozen=True)
+class ReadingPoint:
+    """One period of a cumulative counter, and the reading at its end.
+
+    ``state`` is the absolute meter reading at ``end`` (begin plus every delta up
+    to and including this period); ``consumed`` is the sum of the deltas since the
+    window start, which is what a statistics ``sum`` wants.
+    """
+
+    start: datetime
+    end: datetime
+    state: float
+    consumed: float
+
+
+def reading_series(payload: Any, counters: tuple[str, ...]) -> tuple[ReadingPoint, ...]:
+    """Build the per-period cumulative series for one set of counters.
+
+    The API returns an absolute reading at the window start plus per-period
+    deltas. Reconstructing the series is what makes a backfill into long-term
+    statistics possible: the dashboard wants one point per period, not just the
+    final total.
+    """
+    begin_block = _as_mapping(_as_mapping(payload).get("beginReadings"))
+    begin = 0.0
+    seen_begin = False
+    for counter in counters:
+        value = _as_float(begin_block.get(counter))
+        if value is not None:
+            begin += value
+            seen_begin = True
+    if not seen_begin:
+        return ()
+
+    points: list[ReadingPoint] = []
+    state = begin
+    consumed = 0.0
+    for period in parse_p4_periods(payload):
+        start = parse_period_timestamp(period.get("dateFrom"))
+        end = parse_period_timestamp(period.get("dateTo"))
+        if start is None or end is None:
+            continue
+        usage = _as_mapping(period.get("usage"))
+        delta = 0.0
+        for counter in counters:
+            value = _as_float(usage.get(counter))
+            if value is not None:
+                delta += value
+        state += delta
+        consumed += delta
+        points.append(
+            ReadingPoint(
+                start=start,
+                end=end,
+                state=round(state, 3),
+                consumed=round(consumed, 3),
+            )
+        )
+    return tuple(points)
 
 
 def readings_from_p4(payload: Any) -> dict[str, MeterReading]:
@@ -385,6 +452,8 @@ def build_snapshot(
         electricity_return_off_peak=readings["return_off_peak"].total,
         gas_total=gas_total,
         gas_source=gas_source,
+        electricity_payload=p4_payload,
+        gas_payload=gas_p4_payload,
     )
 
 

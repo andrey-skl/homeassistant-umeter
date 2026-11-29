@@ -77,7 +77,7 @@ you to reauthenticate instead of failing silently.
 *Settings → Devices & services → umeter.nl → Configure* sets the poll interval
 (default **60 minutes**, allowed 15–1440). umeter.nl receives new values from the
 grid operator roughly once a day, so polling faster mostly costs requests
-without new data. Requests carry a `homeassistant-umeter/0.2.0` user agent.
+without new data. Requests carry a `homeassistant-umeter/0.3.0` user agent.
 
 ## Energy dashboard
 
@@ -91,6 +91,21 @@ without new data. Requests carry a `homeassistant-umeter/0.2.0` user agent.
 
 Because the data comes from the grid operator, readings typically lag behind by
 hours to a day; expect the dashboard to catch up rather than show live power.
+
+### History before installation
+
+Home Assistant statistics begin when an entity is created, so on a fresh install the
+days before it existed stay empty — a sensor cannot fill in its own past.
+
+The API, however, already returns a window of daily periods (~7 days with the 8-day
+request this integration makes). Since 0.3.0 the integration imports those periods as
+long-term statistics **once, on first setup**, so the dashboard starts with a week of
+history instead of a hole. It does this only when a statistic has no rows yet, and
+records that it ran, so restarts never rewrite the recorder's own data.
+
+Sub-hourly periods (the API answers with 15-minute rows for short windows) are folded
+into their hour, because Home Assistant requires statistics timestamps to be the top
+of an hour. Only the window the API exposes can be recovered — anything older is gone.
 
 ## How the API works (reverse engineered)
 
