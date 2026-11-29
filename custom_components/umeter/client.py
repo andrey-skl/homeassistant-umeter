@@ -19,7 +19,11 @@ What is known about the API (reverse engineered, no official documentation):
 * ``GET https://mp.umeter.nl/api/MP/LastDayRequests?eanId=<ean>&number=<n>``
   returns bookkeeping about the day requests that umeter.nl sent to the grid
   operator. Its contents are not modelled by the Java reference
-  implementation; we only scan it for gas counters (see ``extract_gas_total``).
+  implementation and are not needed for the meter readings.
+* Gas is a second metering point on the same address. Its EAN lives in
+  ``addresses[].gEan.ean``, and the same ``/api/P4/`` endpoint returns the gas
+  series when that EAN is used, with counter ``r180`` instead of the electricity
+  ``r181``/``r182``/``r281``/``r282`` and hourly periods.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -43,7 +47,7 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-USER_AGENT = "homeassistant-umeter/0.1.0"
+USER_AGENT = "homeassistant-umeter/0.2.0"
 LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
 
 # Refresh the token a minute before it expires.
@@ -96,14 +100,6 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _first_number(mapping: Mapping[str, Any], keys: Iterable[str]) -> float | None:
-    for key in keys:
-        number = _as_float(mapping.get(key))
-        if number is not None:
-            return number
-    return None
-
-
 def parse_period_timestamp(value: Any) -> datetime | None:
     """Parse an ``YYYY-MM-DD HH:MM:SS`` timestamp as Europe/Amsterdam time."""
     if not isinstance(value, str):
@@ -130,6 +126,16 @@ class UmeterAddress:
     price_peak: float | None = None
     price_off_peak: float | None = None
     flat_fee: float | None = None
+    # The portal keeps a separate EAN for the gas meter on the same address. Gas
+    # readings use the same /api/P4/ endpoint, just with this EAN, and the counter
+    # comes back as r180 instead of r181/r182/r281/r282.
+    gas_ean: str | None = None
+    gas_status: str | None = None
+
+    @property
+    def has_gas(self) -> bool:
+        """Whether this address has a gas meter attached in the portal."""
+        return bool(self.gas_ean)
 
     @property
     def label(self) -> str:
@@ -214,6 +220,10 @@ def parse_customer(payload: Any) -> tuple[str, list[UmeterAddress]]:
         ean = ean_block.get("ean") or raw.get("ean")
         if not isinstance(ean, str) or not ean:
             continue
+        # The gas meter lives on the same address under its own EAN; dropping this
+        # is what made gas invisible before.
+        gas_block = _as_mapping(raw.get("gEan"))
+        gas_ean = gas_block.get("ean")
         addresses.append(
             UmeterAddress(
                 account_id=account_id,
@@ -223,6 +233,10 @@ def parse_customer(payload: Any) -> tuple[str, list[UmeterAddress]]:
                 price_peak=_as_float(ean_block.get("pricePeak")),
                 price_off_peak=_as_float(ean_block.get("priceOffPeak")),
                 flat_fee=_as_float(ean_block.get("flatFee")),
+                gas_ean=gas_ean if isinstance(gas_ean, str) and gas_ean else None,
+                gas_status=(
+                    gas_block.get("status") if isinstance(gas_block.get("status"), str) else None
+                ),
             )
         )
 
@@ -262,108 +276,53 @@ def readings_from_p4(payload: Any) -> dict[str, MeterReading]:
 
 # --- gas -------------------------------------------------------------------
 #
-# The Java reference implementation models no gas at all: the P4 payload it
-# handles only carries the four electricity counters (r181, r182, r281, r282).
-# We therefore do not invent a gas series. Instead we scan the payloads we do
-# receive for something that looks like a gas counter (a key containing "gas"
-# with a numeric reading, or a nested gas section with begin/period values)
-# and only expose a gas sensor when such a counter is actually present.
+# Gas is a *separate metering point*, not a field on the electricity payload: the
+# address carries its own gas EAN (gEan), and the same /api/P4/ endpoint returns
+# gas when that EAN is used. The counter is r180 instead of the electricity
+# r181/r182/r281/r282, and periods are hourly rather than 15-minute.
+#
+# Verified in the portal SPA at my.umeter.nl, which builds
+# [baseUrl, "api/P4/", gasEan, "/", from, "/", to] and renders
+# beginReadings.r180 and aData[].usage.r180 with a "CONSUMPTION (m3)" header.
+# The Java reference implementation (bertrik/umeter-api) models no gas at all,
+# which is why this was previously believed absent.
 
-GAS_SECTION_KEYS = ("gas", "gData", "gasData", "gasReadings", "gasUsage")
-GAS_VALUE_KEYS = ("value", "reading", "total", "r181", "r281", "m3", "usage")
-GAS_PERIOD_KEYS = ("aData", "data", "periods", "items", "readings")
+GAS_COUNTER_KEY = "r180"
 
 
-def _gas_from_section(section: Any) -> float | None:
-    """Extract a cumulative m3 counter from a gas-like section."""
-    if not isinstance(section, Mapping):
-        return None
-
-    begin_block = _as_mapping(
-        section.get("beginReadings") or section.get("beginReading")
+def gas_readings_from_p4(payload: Any) -> MeterReading:
+    """Derive the cumulative gas reading in m3 from a gas P4 payload."""
+    begin = _as_mapping(_as_mapping(payload).get("beginReadings"))
+    periods = parse_p4_periods(payload)
+    return MeterReading(
+        begin=_as_float(begin.get(GAS_COUNTER_KEY)),
+        delta=_sum_usage(periods, GAS_COUNTER_KEY),
     )
-    begin = _first_number(begin_block, GAS_VALUE_KEYS)
-    if begin is None:
-        begin = _first_number(section, ("beginReading", "beginValue", "total"))
-
-    delta = 0.0
-    seen = False
-    for key in GAS_PERIOD_KEYS:
-        periods = section.get(key)
-        if not isinstance(periods, list):
-            continue
-        for period in periods:
-            period = _as_mapping(period)
-            usage = period.get("usage")
-            if isinstance(usage, Mapping):
-                value = _first_number(usage, GAS_VALUE_KEYS)
-            else:
-                value = _first_number(period, ("usage", "gasUsage", "value", "m3"))
-            if value is None:
-                continue
-            delta += value
-            seen = True
-
-    if begin is not None:
-        return round(begin + (delta if seen else 0.0), 3)
-    if seen:
-        return round(delta, 3)
-    return None
 
 
-def _walk_gas(value: Any, path: str = "") -> Iterable[tuple[str, float]]:
-    """Yield (source path, value) for every gas-looking numeric counter."""
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                continue
-            key_path = f"{path}.{key}" if path else key
-            if "gas" in key.lower():
-                number = _as_float(item)
-                if number is not None:
-                    yield key_path, number
-                elif isinstance(item, Mapping):
-                    total = _gas_from_section(item)
-                    if total is not None:
-                        yield key_path, total
-            yield from _walk_gas(item, key_path)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _walk_gas(item, f"{path}[{index}]")
+def gas_end_reading(payload: Any) -> float | None:
+    """Return the endReadings.r180 total the portal also sends, for cross-checks."""
+    end = _as_mapping(_as_mapping(payload).get("endReadings"))
+    return _as_float(end.get(GAS_COUNTER_KEY))
 
 
-def extract_gas_total(*payloads: Any) -> tuple[float | None, str | None]:
-    """Best effort: find a cumulative gas counter in any of the payloads.
+def select_address(customer_payload: Any, ean: str) -> UmeterAddress | None:
+    """Return the live address for ``ean`` from a customer payload.
 
-    Returns ``(value, source)`` where source describes where the value came
-    from, or ``(None, None)`` when nothing gas-like was found.
+    The config entry only persists the electricity EAN, so an address rebuilt
+    from it carries no gas EAN and no tariffs. Every poll fetches the customer
+    payload anyway, so the address used for the poll is taken from there: that
+    is the only place gEan, pricePeak and priceOffPeak actually live, and it
+    stays correct when the portal changes without a reload.
     """
-    candidates: list[tuple[str, float]] = []
-    for payload in payloads:
-        if not isinstance(payload, Mapping):
-            continue
-        for key in GAS_SECTION_KEYS:
-            total = _gas_from_section(payload.get(key))
-            if total is not None:
-                candidates.append((key, total))
-        candidates.extend(_walk_gas(payload))
-
-    if not candidates:
-        return None, None
-
-    # Prefer an explicitly named total/reading over a per-period usage value.
-    def rank(item: tuple[str, float]) -> tuple[int, int]:
-        path = item[0].lower()
-        if "total" in path:
-            return (0, len(path))
-        if "reading" in path:
-            return (1, len(path))
-        if "come" in path:  # cumulative-ish
-            return (2, len(path))
-        return (3, len(path))
-
-    source, value = sorted(candidates, key=rank)[0]
-    return value, source
+    try:
+        _, addresses = parse_customer(customer_payload)
+    except UmeterError:
+        return None
+    for candidate in addresses:
+        if candidate.ean == ean:
+            return candidate
+    return None
 
 
 def build_snapshot(
@@ -372,8 +331,15 @@ def build_snapshot(
     p4_payload: Any,
     metering_point_payload: Any = None,
     now: datetime | None = None,
+    *,
+    gas_p4_payload: Any = None,
 ) -> UmeterSnapshot:
-    """Combine the raw payloads into one snapshot."""
+    """Combine the raw payloads into one snapshot.
+
+    ``gas_p4_payload`` is keyword-only and appended last on purpose: it was briefly
+    inserted before ``now``, which would have fed a caller's positional timestamp
+    into the gas parser and replaced its snapshot time with the wall clock.
+    """
     now = now or datetime.now(LOCAL_TZ)
     periods = parse_p4_periods(p4_payload)
     readings = readings_from_p4(p4_payload)
@@ -381,7 +347,18 @@ def build_snapshot(
     period_start = parse_period_timestamp(periods[0].get("dateFrom")) if periods else None
     period_end = parse_period_timestamp(periods[-1].get("dateTo")) if periods else None
 
-    gas_total, gas_source = extract_gas_total(p4_payload, metering_point_payload)
+    gas_total = None
+    gas_source = None
+    if gas_p4_payload is not None:
+        # Gas parsing must never abort the electricity update: an unusable gas
+        # payload means "no gas this poll", not "the whole poll failed".
+        try:
+            gas_total = gas_readings_from_p4(gas_p4_payload).total
+        except UmeterError as err:
+            _LOGGER.debug("ignoring unreadable gas payload: %s", err)
+            gas_total = None
+        if gas_total is not None:
+            gas_source = f"p4:{GAS_COUNTER_KEY}"
 
     return UmeterSnapshot(
         address=address,
@@ -606,14 +583,29 @@ class UmeterClient:
         customer = await self.async_get_customer()
         today = today or datetime.now(LOCAL_TZ).date()
         start = today - timedelta(days=max(lookback_days, 5) - 1)
-        p4 = await self.async_get_p4(address.ean, start, today)
-        metering_point = await self.async_get_last_day_requests(address.ean)
+
+        # The address rebuilt from the config entry carries only the electricity
+        # EAN, so the gas EAN and the tariffs have to come from the live payload.
+        live_address = select_address(customer, address.ean) or address
+
+        p4 = await self.async_get_p4(live_address.ean, start, today)
+        metering_point = await self.async_get_last_day_requests(live_address.ean)
+
+        # Gas is a second metering point on the same address. A failure here must
+        # never take down the electricity poll.
+        gas_p4: Any = None
+        if live_address.gas_ean:
+            try:
+                gas_p4 = await self.async_get_p4(live_address.gas_ean, start, today)
+            except (UmeterError, aiohttp.ClientError) as err:
+                _LOGGER.debug("gas readings unavailable for %s: %s", live_address.label, err)
 
         snapshot = build_snapshot(
-            address,
+            live_address,
             customer,
             p4,
             metering_point,
+            gas_p4_payload=gas_p4,
         )
         if snapshot.interval_count == 0 and snapshot.electricity_consumption_total is None:
             raise UmeterResponseError("P4 response contained no meter readings")

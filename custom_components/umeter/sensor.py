@@ -32,8 +32,24 @@ class UmeterSensorEntityDescription(SensorEntityDescription):
 
 
 def _has_return(snapshot: UmeterSnapshot) -> bool:
-    """Return sensors are only useful when the meter reports production."""
-    return bool(snapshot.electricity_return_total)
+    """Return sensors exist whenever the meter reports the counters.
+
+    Note ``is not None`` rather than truthiness: a meter that has returned 0.0 kWh
+    so far does report production, and ``bool(0.0)`` would hide its entities
+    forever because registration only happens at setup.
+    """
+    return snapshot.electricity_return_total is not None
+
+
+def _has_gas_meter(snapshot: UmeterSnapshot) -> bool:
+    """Gas capability comes from the address, not from a poll's success.
+
+    Gating on ``gas_total`` meant a single transient gas failure during the first
+    refresh left the entity unregistered until the integration was reloaded.
+    ``has_gas`` is a property of the metering point, so the entity is registered and
+    simply reports unavailable until readings arrive.
+    """
+    return snapshot.address.has_gas
 
 
 def _has_tariff(value_fn: Callable[[UmeterSnapshot], float | None]) -> Callable[
@@ -120,7 +136,7 @@ SENSOR_DESCRIPTIONS: tuple[UmeterSensorEntityDescription, ...] = (
         suggested_display_precision=3,
         icon="mdi:fire",
         value_fn=lambda snapshot: snapshot.gas_total,
-        exists_fn=lambda snapshot: snapshot.gas_total is not None,
+        exists_fn=_has_gas_meter,
     ),
     UmeterSensorEntityDescription(
         key="tariff_peak",

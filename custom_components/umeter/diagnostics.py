@@ -30,6 +30,11 @@ async def async_get_config_entry_diagnostics(
     data[CONF_PASSWORD] = "**REDACTED**"
     if CONF_USERNAME in data:
         data[CONF_USERNAME] = _mask(str(data[CONF_USERNAME]))
+    # The electricity EAN is persisted in the entry and was published in the clear
+    # here while only the snapshot's copy was masked.
+    for key, value in data.items():
+        if isinstance(value, str) and "ean" in key.lower():
+            data[key] = _mask(value)
 
     diagnostics: dict[str, Any] = {
         "entry": {
@@ -54,7 +59,13 @@ async def async_get_config_entry_diagnostics(
         return diagnostics
 
     address = asdict(snapshot.address)
-    address["ean"] = _mask(address["ean"])
+    # Mask every meter identifier, not just the electricity one. gas_ean joined the
+    # address in 0.2.0, and asdict() would otherwise publish the full gas EAN in
+    # diagnostics despite the promise above; masking by key shape keeps the next
+    # identifier added here from leaking the same way.
+    for key, value in address.items():
+        if isinstance(value, str) and "ean" in key.lower():
+            address[key] = _mask(value)
     address.pop("street", None)
 
     diagnostics["snapshot"] = {

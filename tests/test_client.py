@@ -23,7 +23,8 @@ from custom_components.umeter.client import (
     UmeterNoMetersError,
     UmeterResponseError,
     build_snapshot,
-    extract_gas_total,
+    gas_end_reading,
+    gas_readings_from_p4,
     parse_customer,
 )
 from custom_components.umeter.totals import merge_monotonic
@@ -225,28 +226,48 @@ async def test_snapshot_derives_cumulative_readings() -> None:
 
 
 async def test_gas_is_extracted_when_the_api_exposes_a_counter() -> None:
-    payload = load_fixture("p4.json")
-    payload["gas"] = {
-        "beginReadings": {"r181": 1234.5},
-        "aData": [
-            {"dateFrom": "2026-09-01 00:00:00", "usage": {"r181": 0.4}},
-            {"dateFrom": "2026-09-02 00:00:00", "usage": {"r181": 0.2}},
-        ],
-    }
+    """Gas is a separate metering point with its own EAN and counter r180.
 
-    value, source = extract_gas_total(payload)
-    assert value == pytest.approx(1235.1)
-    assert source == "gas"
+    Verified against the portal SPA: the gas view calls the same api/P4/ endpoint
+    with address.gEan.ean and renders beginReadings.r180 / usage.r180 as m3.
+    """
+    _, addresses = parse_customer(load_fixture("customer_gas.json"))
+    assert addresses[0].gas_ean == "871687130000000009"
+    assert addresses[0].has_gas is True
 
-    _, addresses = parse_customer(load_fixture("customer.json"))
-    snapshot = build_snapshot(addresses[0], load_fixture("customer.json"), payload)
-    assert snapshot.gas_total == pytest.approx(1235.1)
+    gas_payload = load_fixture("p4_gas.json")
+    reading = gas_readings_from_p4(gas_payload)
+    assert reading.begin == pytest.approx(3120.75)
+    assert reading.delta == pytest.approx(1.90)  # 0.05 + 0.04 + 0.61 + 1.20
+    assert reading.total == pytest.approx(3122.65)
+
+    snapshot = build_snapshot(
+        addresses[0],
+        load_fixture("customer_gas.json"),
+        load_fixture("p4.json"),
+        gas_p4_payload=gas_payload,
+    )
+    assert snapshot.gas_total == pytest.approx(3122.65)
+    assert snapshot.gas_source == "p4:r180"
+
+
+async def test_gas_end_reading_is_available_for_cross_checks() -> None:
+    assert gas_end_reading(load_fixture("p4_gas.json")) == pytest.approx(3128.15)
 
 
 async def test_gas_is_not_invented() -> None:
-    value, source = extract_gas_total(load_fixture("p4.json"))
-    assert value is None
-    assert source is None
+    """Without a gas EAN there is no gas meter, and no gas value is fabricated."""
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    assert addresses[0].gas_ean is None
+    assert addresses[0].has_gas is False
+
+    snapshot = build_snapshot(
+        addresses[0],
+        load_fixture("customer.json"),
+        load_fixture("p4.json"),
+    )
+    assert snapshot.gas_total is None
+    assert snapshot.gas_source is None
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +297,139 @@ async def test_fetch_snapshot_requests_the_expected_endpoints() -> None:
         "number": "5",
     }
     assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_fetch_snapshot_requests_the_gas_metering_point() -> None:
+    """With a gas EAN on the address, the same endpoint is polled a second time.
+
+    Gas is not a field on the electricity payload: it is a second metering point
+    that answers on /api/P4/ with its own EAN and the r180 counter.
+    """
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(200, load_fixture("p4_gas.json")),
+    )
+    client = make_client(session)
+    _, addresses = parse_customer(load_fixture("customer_gas.json"))
+
+    snapshot = await client.async_fetch_snapshot(
+        addresses[0], lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    p4_calls = session.calls_to("/api/P4/")
+    assert len(p4_calls) == 2
+    assert p4_calls[0]["url"].endswith("/871687120000000001/20260826/20260902")
+    assert p4_calls[1]["url"].endswith("/871687130000000009/20260826/20260902")
+    assert snapshot.gas_total == pytest.approx(3122.65)
+    assert snapshot.gas_source == "p4:r180"
+    # Electricity is unaffected by the extra call.
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_a_failing_gas_fetch_does_not_break_the_electricity_poll() -> None:
+    """A gas outage must degrade to 'no gas', never to a failed poll."""
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(500, {"error": "boom"}),
+    )
+    client = make_client(session)
+    _, addresses = parse_customer(load_fixture("customer_gas.json"))
+
+    snapshot = await client.async_fetch_snapshot(
+        addresses[0], lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    assert snapshot.gas_total is None
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_gas_is_polled_when_the_entry_only_knows_the_electricity_ean() -> None:
+    """The config entry persists only CONF_EAN, so the gas EAN must come from the API.
+
+    coordinator.py rebuilds UmeterAddress(account_id, ean) from entry data on every
+    start, which leaves gas_ean None. Gating the gas request on that address meant
+    gas never ran in Home Assistant after setup or reload.
+    """
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(200, load_fixture("p4_gas.json")),
+    )
+    client = make_client(session)
+    # Exactly what the coordinator passes in: no gas EAN, no tariffs.
+    stored_address = UmeterAddress(account_id="account-1", ean="871687120000000001")
+    assert stored_address.gas_ean is None
+
+    snapshot = await client.async_fetch_snapshot(
+        stored_address, lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    p4_calls = session.calls_to("/api/P4/")
+    assert len(p4_calls) == 2
+    assert p4_calls[1]["url"].endswith("/871687130000000009/20260826/20260902")
+    assert snapshot.gas_total == pytest.approx(3122.65)
+    # The live address also carries the tariffs the entry never stored.
+    assert snapshot.address.price_peak == pytest.approx(0.26119)
+    assert snapshot.address.price_off_peak == pytest.approx(0.20976)
+
+
+async def test_malformed_gas_payload_does_not_abort_the_electricity_update() -> None:
+    """An unusable gas response means 'no gas', never a failed poll."""
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer_gas.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+        FakeResponse(200, []),  # gas endpoint answers 200 with an unusable body
+    )
+    client = make_client(session)
+    _, addresses = parse_customer(load_fixture("customer_gas.json"))
+
+    snapshot = await client.async_fetch_snapshot(
+        addresses[0], lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    assert snapshot.gas_total is None
+    assert snapshot.gas_source is None
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_build_snapshot_keeps_now_as_the_fifth_positional_argument() -> None:
+    """Existing callers pass ``now`` positionally; that must not change meaning.
+
+    ``gas_p4_payload`` was briefly inserted before ``now``, which would have parsed a
+    caller's timestamp as gas data and silently replaced the snapshot time with the
+    wall clock. It is now keyword-only and appended last.
+    """
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    stamp = datetime(2026, 9, 2, 10, 0, tzinfo=LOCAL_TZ)
+
+    snapshot = build_snapshot(
+        addresses[0], load_fixture("customer.json"), load_fixture("p4.json"), None, stamp
+    )
+
+    assert snapshot.fetched_at == stamp
+    assert snapshot.gas_total is None
+
+    with pytest.raises(TypeError):
+        # Sixth positional argument on purpose: gas_p4_payload is keyword-only, so
+        # no existing positional caller can be silently rebound.
+        build_snapshot(  # pyright: ignore[reportCallIssue]
+            addresses[0],
+            load_fixture("customer.json"),
+            load_fixture("p4.json"),
+            None,
+            stamp,
+            load_fixture("p4_gas.json"),
+        )
 
 
 async def test_empty_p4_response_is_an_error() -> None:

@@ -1,0 +1,41 @@
+{
+  "id": "0a1b2c3d-1111-2222-3333-444455556666",
+  "surName": "Test Account",
+  "lang": "NL",
+  "addresses": [
+    {
+      "id": 63232,
+      "gId": "2defb474-c426-4fd8-a937-e41c104bccc7",
+      "title": "Teststraat",
+      "status": "Ok",
+      "street": "Teststraat",
+      "city": "Gouda",
+      "zipCode": "2803dn",
+      "supplier": "Eneco",
+      "eEan": {
+        "ean": "871687120000000001",
+        "pricePeak": 0.26119,
+        "priceOffPeak": 0.20976,
+        "flatFee": 64.8,
+        "peakHourEndsOn": 23,
+        "status": "Ok"
+      },
+      "gEan": {
+        "ean": "871687130000000009",
+        "status": "Ok"
+      },
+      "devices": [
+        {
+          "id": "871687120000000001",
+          "name": "Main elec meter",
+          "type": "mainelec"
+        },
+        {
+          "id": "871687130000000009",
+          "name": "Gas meter",
+          "type": "gas"
+        }
+      ]
+    }
+  ]
+}

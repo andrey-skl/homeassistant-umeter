@@ -24,26 +24,27 @@ def load_fixture(name: str):
     return json.loads((FIXTURES / name).read_text())
 
 
-def customer_payload() -> dict:
-    return load_fixture("customer.json")
+def customer_payload(with_gas: bool = False) -> dict:
+    """Account payload; the gas variant carries a gEan on the address."""
+    return load_fixture("customer_gas.json" if with_gas else "customer.json")
 
 
-def p4_payload(with_gas: bool = False) -> dict:
-    payload = load_fixture("p4.json")
-    if with_gas:
-        payload["gas"] = {
-            "beginReadings": {"r181": 500.0},
-            "aData": [{"dateFrom": "2026-09-01 00:00:00", "usage": {"r181": 0.7}}],
-        }
-    return payload
+def p4_payload() -> dict:
+    return load_fixture("p4.json")
+
+
+def gas_p4_payload() -> dict:
+    """The gas metering point's own P4 payload, counter r180."""
+    return load_fixture("p4_gas.json")
 
 
 def make_snapshot(with_gas: bool = False) -> UmeterSnapshot:
-    _, addresses = parse_customer(customer_payload())
+    _, addresses = parse_customer(customer_payload(with_gas))
     return build_snapshot(
         addresses[0],
-        customer_payload(),
-        p4_payload(with_gas),
+        customer_payload(with_gas),
+        p4_payload(),
+        gas_p4_payload=gas_p4_payload() if with_gas else None,
         now=datetime(2026, 9, 2, 10, 0, tzinfo=LOCAL_TZ),
     )
 

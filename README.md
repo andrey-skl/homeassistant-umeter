@@ -136,18 +136,41 @@ unaffected.
 
 ## Gas
 
-The Java reference implementation models **no gas at all**: the P4 payload it
-handles carries only `r181`, `r182`, `r281`, `r282`, and no gas EAN or gas
-counter appears anywhere in its recorded fixtures. `GET /api/MP/LastDayRequests`
-answered `200 []` (empty JSON array) for an unknown EAN during development, so
-nothing about a gas payload could be observed either.
+Gas **is** available, but it is a **separate metering point**, not a field on the
+electricity payload. The address object carries a gas EAN next to the electricity
+EAN:
 
-This integration therefore does **not** fabricate a gas series. It scans the P4
-and last-day-request responses for something that looks like a gas counter — a
-key containing `gas` with a numeric value, or a `gas`/`gData`/`gasData` section
-with `beginReadings`/`aData` — and only then creates a *Gas consumption* entity
-(m³, `total_increasing`). If your account does return gas and no entity appears,
-open an issue with the (redacted) response shape.
+```json
+{ "eEan": { "ean": "871687120000000001", ... },
+  "gEan": { "ean": "871687130000000009", ... } }
+```
+
+Polling the **same** `GET /api/P4/{ean}/{from}/{to}` endpoint with the *gas* EAN
+returns the gas series, with the counter `r180` instead of `r181/r182/r281/r282`:
+
+```json
+{ "beginReadings": { "r180": 3120.75 }, "beginReadingsDate": "20260901",
+  "endReadings":   { "r180": 3128.15 },
+  "aData": [ { "dateFrom": "...", "dateTo": "...", "usage": { "r180": 0.61 } } ] }
+```
+
+So a *Gas consumption* entity is created when, and only when, your address has a
+gas EAN. The cumulative reading is `beginReadings.r180` plus the summed
+`aData[].usage.r180` deltas, exposed in m³ with `state_class: total_increasing`,
+which the Energy dashboard accepts as a gas source.
+
+This was verified against the portal itself (`my.umeter.nl`): the bundle builds
+`[baseUrl, "api/P4/", gasEan, "/", from, "/", to]` and the gas view renders
+`beginReadings.r180` / `usage.r180` under a “CONSUMPTION (m3)” header. Gas periods
+are hourly rather than the electricity 15-minute ones, so an 8-day window usually
+comes back as daily gas rows.
+
+Note that the Java reference implementation (`bertrik/umeter-api`) models no gas
+at all — it is simply incomplete, which is why gas was long assumed absent.
+
+**If no gas entity appears** and you do see gas usage on umeter.nl, the gas EAN is
+missing from your address in the portal (Address → *Gas EAN*). Fix it there and
+reload the integration; no code change is involved.
 
 ## Tests
 
