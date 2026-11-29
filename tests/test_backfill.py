@@ -87,6 +87,31 @@ async def _stored_marker(hass, entry) -> dict:
     return await store.async_load() or {}
 
 
+async def _wait_for_marker(hass, recorder, entry, timeout: float = 10.0) -> dict:
+    """Wait for the background backfill to record itself.
+
+    Asserting the marker straight after setup races the background task: its first
+    step is a Store read, so on a slow runner the marker is not written yet.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        mark = await _stored_marker(hass, entry)
+        if mark.get("statistics_backfilled"):
+            return mark
+        await hass.async_block_till_done()
+        await recorder.async_block_till_done()
+        await asyncio.sleep(0.05)
+    return await _stored_marker(hass, entry)
+
+
+async def _settle(hass, recorder, rounds: int = 12) -> None:
+    """Give a background attempt every chance to finish before asserting absence."""
+    for _ in range(rounds):
+        await hass.async_block_till_done()
+        await recorder.async_block_till_done()
+        await asyncio.sleep(0.02)
+
+
 # --- the series itself -------------------------------------------------------
 
 
@@ -368,6 +393,7 @@ async def test_a_transient_gas_failure_leaves_gas_pending(
     assert electricity, "electricity must still be imported"
     assert await _rows(hass, "sensor.umeter_nl_gouda_gas_consumption") == []
 
+    await _settle(hass, recorder_mock)
     assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
 
 
@@ -383,7 +409,9 @@ async def test_an_account_without_gas_settles(
         hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
     )
 
-    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+    assert (await _wait_for_marker(hass, recorder_mock, entry)).get(
+        "statistics_backfilled"
+    ) is True
 
 
 async def test_a_corrected_total_is_not_backfilled(
@@ -408,6 +436,7 @@ async def test_a_corrected_total_is_not_backfilled(
     assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == []
     result = await async_backfill_statistics(hass, entry, corrected)
     assert "electricity_consumption" in result.pending
+    await _settle(hass, recorder_mock)
     assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
 
 
@@ -431,7 +460,9 @@ async def test_a_counter_the_meter_never_reports_settles(
 
     assert "electricity_return_peak" not in result.pending
     assert result.complete is True
-    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+    assert (await _wait_for_marker(hass, recorder_mock, entry)).get(
+        "statistics_backfilled"
+    ) is True
 
 
 async def test_absent_return_sensors_settle(
@@ -454,7 +485,9 @@ async def test_absent_return_sensors_settle(
         hass, recorder_mock, "sensor.umeter_nl_gouda_electricity_consumption"
     )
 
-    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
+    assert (await _wait_for_marker(hass, recorder_mock, entry)).get(
+        "statistics_backfilled"
+    ) is True
 
 
 async def test_existing_statistics_settle_before_payload_checks(
