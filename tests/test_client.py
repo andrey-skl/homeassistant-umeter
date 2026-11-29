@@ -1,0 +1,336 @@
+"""Tests for the umeter.nl API client.
+
+Everything here runs against in-memory fake HTTP responses; no socket is
+opened (the Home Assistant test plugin additionally blocks sockets).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime
+from pathlib import Path
+
+import aiohttp
+import pytest
+
+from custom_components.umeter.client import (
+    LOCAL_TZ,
+    MeterReading,
+    UmeterAddress,
+    UmeterAuthError,
+    UmeterClient,
+    UmeterConnectionError,
+    UmeterNoMetersError,
+    UmeterResponseError,
+    build_snapshot,
+    extract_gas_total,
+    parse_customer,
+)
+from custom_components.umeter.totals import merge_monotonic
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def load_fixture(name: str):
+    return json.loads((FIXTURES / name).read_text())
+
+
+class FakeResponse:
+    """Stand-in for aiohttp's response object."""
+
+    def __init__(self, status: int = 200, payload=None, text: str | None = None):
+        self.status = status
+        self._payload = payload
+        self._text = text
+
+    async def text(self) -> str:
+        if self._text is not None:
+            return self._text
+        return json.dumps(self._payload)
+
+    async def __aenter__(self) -> "FakeResponse":
+        return self
+
+    async def __aexit__(self, *exc_info) -> bool:
+        return False
+
+
+class FakeSession:
+    """Minimal aiohttp.ClientSession replacement that records requests."""
+
+    def __init__(self, *responses):
+        self.calls: list[dict] = []
+        self._responses = list(responses)
+
+    def request(self, method: str, url: str, **kwargs):
+        self.calls.append({"method": method, "url": url, **kwargs})
+        if not self._responses:
+            raise AssertionError(f"unexpected request to {url}")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def calls_to(self, fragment: str) -> list[dict]:
+        return [call for call in self.calls if fragment in call["url"]]
+
+
+def token_response(token: str = "token-1", expires_in: int = 3600) -> FakeResponse:
+    return FakeResponse(
+        200,
+        {
+            "access_token": token,
+            "expires_in": expires_in,
+            "refresh_token": "refresh",
+            "token_type": "Bearer",
+            "scope": "openid",
+            "userName": "user@example.com",
+            "accountId": "account-1",
+        },
+    )
+
+
+def make_client(session: FakeSession) -> UmeterClient:
+    return UmeterClient(session, username="user@example.com", password="secret")
+
+
+# ---------------------------------------------------------------------------
+# authentication
+# ---------------------------------------------------------------------------
+
+
+async def test_login_uses_password_grant() -> None:
+    session = FakeSession(token_response())
+    client = make_client(session)
+    await client.async_authenticate()
+
+    call = session.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "https://auth.umeter.nl/token"
+    assert call["data"] == {
+        "grant_type": "password",
+        "username": "user@example.com",
+        "password": "secret",
+    }
+    assert call["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
+
+
+async def test_invalid_credentials_raise_auth_error() -> None:
+    session = FakeSession(FakeResponse(400, {"error": "invalid_grant"}))
+    client = make_client(session)
+
+    with pytest.raises(UmeterAuthError):
+        await client.async_authenticate()
+
+
+async def test_401_retries_once_with_a_new_token() -> None:
+    session = FakeSession(
+        token_response("token-1"),
+        FakeResponse(401, {"error": "expired"}),
+        token_response("token-2"),
+        FakeResponse(200, load_fixture("customer.json")),
+    )
+    client = make_client(session)
+
+    account_id, addresses = await client.async_validate()
+
+    assert account_id == "0a1b2c3d-1111-2222-3333-444455556666"
+    assert addresses[0].ean == "871687120000000001"
+    assert len(session.calls_to("/token")) == 2
+    assert session.calls[-1]["headers"]["Authorization"] == "Bearer token-2"
+
+
+async def test_rejected_token_twice_raises_auth_error() -> None:
+    session = FakeSession(
+        token_response("token-1"),
+        FakeResponse(401, {"error": "nope"}),
+        token_response("token-2"),
+        FakeResponse(401, {"error": "still nope"}),
+    )
+    client = make_client(session)
+
+    with pytest.raises(UmeterAuthError):
+        await client.async_get_customer()
+
+
+async def test_connection_error_is_wrapped() -> None:
+    session = FakeSession(aiohttp.ClientConnectionError("unreachable"))
+    client = make_client(session)
+
+    with pytest.raises(UmeterConnectionError):
+        await client.async_authenticate()
+
+
+async def test_timeout_is_wrapped() -> None:
+    session = FakeSession(TimeoutError())
+    client = make_client(session)
+
+    with pytest.raises(UmeterConnectionError):
+        await client.async_authenticate()
+
+
+async def test_non_json_reply_is_a_response_error() -> None:
+    session = FakeSession(token_response(), FakeResponse(200, text="<html>login</html>"))
+    client = make_client(session)
+
+    with pytest.raises(UmeterResponseError):
+        await client.async_get_customer()
+
+
+async def test_account_without_ean_raises_no_meters() -> None:
+    session = FakeSession(
+        token_response(), FakeResponse(200, {"id": "account-1", "addresses": []})
+    )
+    client = make_client(session)
+
+    with pytest.raises(UmeterNoMetersError):
+        await client.async_validate()
+
+
+# ---------------------------------------------------------------------------
+# parsing
+# ---------------------------------------------------------------------------
+
+
+async def test_parse_customer_extracts_tariffs() -> None:
+    account_id, addresses = parse_customer(load_fixture("customer.json"))
+
+    assert account_id == "0a1b2c3d-1111-2222-3333-444455556666"
+    assert addresses[0].price_peak == pytest.approx(0.26119)
+    assert addresses[0].price_off_peak == pytest.approx(0.20976)
+    assert addresses[0].label == "umeter.nl Gouda"
+
+
+async def test_meter_reading_total() -> None:
+    assert MeterReading(begin=6190.0, delta=2.72).total == pytest.approx(6192.72)
+    assert MeterReading(begin=None, delta=2.72).total is None
+    assert MeterReading(begin=6190.0, delta=None).total == pytest.approx(6190.0)
+
+
+async def test_snapshot_derives_cumulative_readings() -> None:
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    snapshot = build_snapshot(addresses[0], load_fixture("customer.json"), load_fixture("p4.json"))
+
+    # beginReadings + sum of the per-period deltas
+    assert snapshot.electricity_consumption_peak == pytest.approx(4708.5)
+    assert snapshot.electricity_consumption_off_peak == pytest.approx(6190.05)
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+    assert snapshot.electricity_return_peak == pytest.approx(50.1)
+    assert snapshot.electricity_return_off_peak == pytest.approx(100.2)
+    assert snapshot.electricity_return_total == pytest.approx(150.3)
+    assert snapshot.interval_count == 4
+    assert snapshot.begin_date == "20260901"
+    assert snapshot.period_start == datetime(2026, 9, 1, 0, 0, tzinfo=LOCAL_TZ)
+    assert snapshot.gas_total is None
+
+
+async def test_gas_is_extracted_when_the_api_exposes_a_counter() -> None:
+    payload = load_fixture("p4.json")
+    payload["gas"] = {
+        "beginReadings": {"r181": 1234.5},
+        "aData": [
+            {"dateFrom": "2026-09-01 00:00:00", "usage": {"r181": 0.4}},
+            {"dateFrom": "2026-09-02 00:00:00", "usage": {"r181": 0.2}},
+        ],
+    }
+
+    value, source = extract_gas_total(payload)
+    assert value == pytest.approx(1235.1)
+    assert source == "gas"
+
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    snapshot = build_snapshot(addresses[0], load_fixture("customer.json"), payload)
+    assert snapshot.gas_total == pytest.approx(1235.1)
+
+
+async def test_gas_is_not_invented() -> None:
+    value, source = extract_gas_total(load_fixture("p4.json"))
+    assert value is None
+    assert source is None
+
+
+# ---------------------------------------------------------------------------
+# full poll
+# ---------------------------------------------------------------------------
+
+
+async def test_fetch_snapshot_requests_the_expected_endpoints() -> None:
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(200, []),
+    )
+    client = make_client(session)
+    _, addresses = parse_customer(load_fixture("customer.json"))
+
+    snapshot = await client.async_fetch_snapshot(addresses[0], lookback_days=8, today=date(2026, 9, 2)
+    )
+
+    p4_calls = session.calls_to("/api/P4/")
+    assert len(p4_calls) == 1
+    assert p4_calls[0]["url"].endswith("/871687120000000001/20260826/20260902")
+    assert p4_calls[0]["params"] == {"explain": "false"}
+    assert session.calls_to("/api/MP/LastDayRequests")[0]["params"] == {
+        "eanId": "871687120000000001",
+        "number": "5",
+    }
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+async def test_empty_p4_response_is_an_error() -> None:
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer.json")),
+        FakeResponse(200, {"beginReadings": {}, "aData": []}),
+        FakeResponse(200, []),
+    )
+    client = make_client(session)
+    address = UmeterAddress(account_id="account-1", ean="871687120000000001")
+
+    with pytest.raises(UmeterResponseError):
+        await client.async_fetch_snapshot(address)
+
+
+async def test_failing_metering_point_call_does_not_break_the_poll() -> None:
+    session = FakeSession(
+        token_response(),
+        FakeResponse(200, load_fixture("customer.json")),
+        FakeResponse(200, load_fixture("p4.json")),
+        FakeResponse(500, {"error": "boom"}),
+    )
+    client = make_client(session)
+    address = UmeterAddress(account_id="account-1", ean="871687120000000001")
+
+    snapshot = await client.async_fetch_snapshot(address)
+    assert snapshot.electricity_consumption_total == pytest.approx(10898.55)
+
+
+# ---------------------------------------------------------------------------
+# monotonic persistence
+# ---------------------------------------------------------------------------
+
+
+async def test_monotonic_merge_keeps_the_higher_value() -> None:
+    _, addresses = parse_customer(load_fixture("customer.json"))
+    snapshot = build_snapshot(addresses[0], load_fixture("customer.json"), load_fixture("p4.json"))
+
+    merged, totals, changed = merge_monotonic(snapshot, {})
+    assert changed is True
+    assert totals["electricity_consumption_total"] == pytest.approx(10898.55)
+
+    # A corrected (lower) reading must not win over the stored one.
+    lower = build_snapshot(
+        addresses[0],
+        load_fixture("customer.json"),
+        {
+            "beginReadings": {"r181": 6100.0, "r182": 4700.0},
+            "aData": [
+                {"usage": {"r181": 0.0, "r182": 0.0}},
+            ],
+        },
+    )
+    merged, totals, changed = merge_monotonic(lower, totals)
+    assert changed is False
+    assert merged.electricity_consumption_total == pytest.approx(10898.55)
+    assert merged.electricity_consumption_peak == pytest.approx(4708.5)
