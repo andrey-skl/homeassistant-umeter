@@ -171,6 +171,30 @@ def test_no_points_produces_no_rows() -> None:
     assert build_statistics_rows(()) == []
 
 
+def test_daily_periods_are_stamped_on_their_own_day() -> None:
+    """A statistics row belongs to the period it describes, not the one after it."""
+    payload = {
+        "beginReadings": {"r181": 100.0, "r182": 50.0},
+        "aData": [
+            {
+                "dateFrom": "2026-09-01 00:00:00",
+                "dateTo": "2026-09-02 00:00:00",
+                "usage": {"r181": 1.0, "r182": 2.0},
+            },
+            {
+                "dateFrom": "2026-09-02 00:00:00",
+                "dateTo": "2026-09-03 00:00:00",
+                "usage": {"r181": 3.0, "r182": 4.0},
+            },
+        ],
+    }
+    rows = build_statistics_rows(reading_series(payload, ("r181", "r182")))
+
+    by_day = {row["start"].date().isoformat(): row["sum"] for row in rows[1:]}
+    assert by_day == {"2026-09-01": 3.0, "2026-09-02": 10.0}
+    assert rows[0]["start"] < rows[1]["start"], "the anchor sits before the first day"
+
+
 def test_first_hour_usage_is_not_moved_to_a_later_hour() -> None:
     """The baseline hour must not swallow the first period's own consumption.
 
@@ -385,6 +409,29 @@ async def test_a_corrected_total_is_not_backfilled(
     result = await async_backfill_statistics(hass, entry, corrected)
     assert "electricity_consumption" in result.pending
     assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is None
+
+
+async def test_a_counter_the_meter_never_reports_settles(
+    recorder_mock, enable_custom_integrations, hass
+) -> None:
+    """One tariff present, the other absent: the absent one must not retry forever.
+
+    _has_return() creates all three return entities as soon as the combined total
+    exists, and _combine() allows that total with a single tariff counter - so the
+    per-tariff entity exists while its own total is None.
+    """
+    snapshot = replace(make_snapshot(), electricity_return_peak=None)
+    assert published_total(snapshot, "electricity_return") is not None
+    assert published_total(snapshot, "electricity_return_peak") is None
+
+    entry = await _setup(hass, snapshot)
+    # The entity still exists, which is what made this retry forever.
+    assert find_entity_id(hass, entry, "electricity_return_peak") is not None
+    result = await async_backfill_statistics(hass, entry, snapshot)
+
+    assert "electricity_return_peak" not in result.pending
+    assert result.complete is True
+    assert (await _stored_marker(hass, entry)).get("statistics_backfilled") is True
 
 
 async def test_absent_return_sensors_settle(

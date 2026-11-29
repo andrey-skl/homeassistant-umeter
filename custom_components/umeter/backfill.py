@@ -140,7 +140,11 @@ def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, An
 
     hourly: dict[datetime, ReadingPoint] = {}
     for point in points:
-        bucket = point.end.replace(minute=0, second=0, microsecond=0)
+        # Bucket by the period's own start hour: a statistics row is timestamped at
+        # the start of the hour it describes and carries the cumulative value at the
+        # end of it. Bucketing on `end` shifts every period forward - a daily 1
+        # September period would be written at 2 September.
+        bucket = point.start.replace(minute=0, second=0, microsecond=0)
         hourly[bucket] = point  # later points in the same hour supersede earlier
 
     first = points[0]
@@ -245,16 +249,23 @@ async def async_backfill_statistics(
     imported: dict[str, int] = {}
     pending: list[str] = []
     for spec in SERIES:
+        total = published_total(snapshot, spec.key)
+        if total is None and spec.gas and snapshot.address.has_gas:
+            # A gas meter exists but this poll produced no reading for it: transient.
+            pending.append(spec.key)
+            _LOGGER.debug("gas meter present but no reading yet, will retry")
+            continue
+        if total is None:
+            # This counter is not reported for this meter at all - a single-tariff
+            # connection has a combined return total but no per-tariff one. Nothing to
+            # backfill, and nothing to retry.
+            continue
+
         entity_id = find_entity_id(hass, entry, spec.key)
         if entity_id is None:
-            # A sensor that does not exist for this account is settled: the return
-            # sensors are only created when the meter reports production, and the gas
-            # sensor only when the address has a gas meter. A missing entity that
-            # *should* exist is worth retrying.
-            if published_total(snapshot, spec.key) is None:
-                continue
+            # A reported counter with no entity is a real gap worth retrying.
             pending.append(spec.key)
-            _LOGGER.debug("no entity for %s but a total is published, will retry", spec.key)
+            _LOGGER.debug("no entity for %s though a total is published, will retry", spec.key)
             continue
         if spec.gas and not snapshot.address.has_gas:
             continue
