@@ -103,6 +103,49 @@ async def test_gas_sensor_uses_m3_and_total_increasing(hass, enable_custom_integ
     assert state.attributes["unit_of_measurement"] == "m³"
 
 
+async def test_gas_sensor_is_registered_when_the_first_gas_fetch_fails(
+    hass, enable_custom_integrations
+):
+    """A transient gas failure must not hide the entity until a reload.
+
+    Entities are only created during setup, so gating registration on gas_total
+    meant one failed gas request at first refresh lost the entity for good. The gas
+    meter is still there, so the entity exists and reports unavailable.
+    """
+    failed = make_snapshot(with_gas=True)
+    assert failed.address.has_gas is True
+    failed = replace(failed, gas_total=None, gas_source=None)
+
+    await _setup(hass, failed)
+
+    gas_id = _entity_id(hass, "gas_consumption")
+    assert gas_id is not None
+    assert hass.states.get(gas_id).state == "unknown"
+
+
+async def test_no_gas_sensor_without_a_gas_meter(hass, enable_custom_integrations):
+    await _setup(hass, make_snapshot())
+
+    assert _entity_id(hass, "gas_consumption") is None
+
+
+async def test_return_sensors_exist_when_the_meter_reports_zero(hass, enable_custom_integrations):
+    """0.0 kWh returned is a real reading, not an absence of one."""
+    snapshot = replace(
+        make_snapshot(),
+        electricity_return_total=0.0,
+        electricity_return_peak=0.0,
+        electricity_return_off_peak=0.0,
+    )
+
+    await _setup(hass, snapshot)
+
+    return_id = _entity_id(hass, "electricity_return")
+    assert return_id is not None
+    assert float(hass.states.get(return_id).state) == pytest.approx(0.0)
+    assert _entity_id(hass, "electricity_return_peak") is not None
+
+
 async def test_stored_totals_survive_a_restart(hass, enable_custom_integrations):
     entry = await _setup(hass, make_snapshot())
     first = hass.states.get(_entity_id(hass, "electricity_consumption"))
