@@ -1,7 +1,7 @@
 # umeter.nl for Home Assistant
 
-Unofficial Home Assistant custom integration that pulls your electricity (and,
-when the API exposes it, gas) meter readings from [umeter.nl](https://www.umeter.nl)
+Unofficial Home Assistant custom integration that pulls your electricity and gas
+meter readings from [umeter.nl](https://www.umeter.nl)
 into Home Assistant, so the built-in **Energy dashboard** can use them as
 long-term statistics.
 
@@ -12,8 +12,9 @@ long-term statistics.
 > change or disappear at any time and break this integration. Use at your own
 > risk, with your own account only.
 
-Tested against: a mocked/replayed API only. **No part of this project has ever
-been run against a real umeter.nl account** (see [Limitations](#limitations)).
+Tested against: a real Dutch residential account, since **0.2.0**. Electricity
+(six counters) and gas read correctly, and the gas metering point was confirmed
+on a live account — see [Limitations](#limitations) for what remains unverified.
 
 ## What you get
 
@@ -25,12 +26,16 @@ been run against a real umeter.nl account** (see [Limitations](#limitations)).
 | Electricity return | kWh | `energy` | `total_increasing` | `r281 + r282` (back to the grid) |
 | Electricity return peak | kWh | `energy` | `total_increasing` | `r282` |
 | Electricity return off-peak | kWh | `energy` | `total_increasing` | `r281` |
-| Gas consumption | m³ | `gas` | `total_increasing` | only if the API exposes a gas counter (see [Gas](#gas)) |
+| Gas consumption | m³ | `gas` | `total_increasing` | the gas metering point: `beginReadings.r180` plus the deltas, polled with the address's gas EAN (see [Gas](#gas)) |
 | Peak tariff | EUR/kWh | – | – | `addresses[].eEan.pricePeak` |
 | Off-peak tariff | EUR/kWh | – | – | `addresses[].eEan.priceOffPeak` |
 
-The return entities only exist when the meter actually reports production;
-the gas entity only exists when a gas counter is found in the API response.
+The return entities exist when the meter reports the return counters (a reported
+`0.0` counts — that is a meter which has not returned anything yet, not a missing
+counter). The gas entity is registered whenever the address carries a gas EAN, and
+shows `unknown` until readings arrive. The tariff entities only exist for accounts
+whose address exposes `pricePeak`/`priceOffPeak`; many do not, including the
+account this was verified against.
 
 The meter values are **cumulative readings**, not per-day figures: umeter.nl
 returns the absolute reading at the start of a period plus per-period *deltas*,
@@ -72,7 +77,7 @@ you to reauthenticate instead of failing silently.
 *Settings → Devices & services → umeter.nl → Configure* sets the poll interval
 (default **60 minutes**, allowed 15–1440). umeter.nl receives new values from the
 grid operator roughly once a day, so polling faster mostly costs requests
-without new data. Requests carry a `homeassistant-umeter/0.1.0` user agent.
+without new data. Requests carry a `homeassistant-umeter/0.2.0` user agent.
 
 ## Energy dashboard
 
@@ -98,8 +103,9 @@ and its recorded fixtures:
   `userName`, `accountId`. Everything else uses `Authorization: Bearer <token>`.
   A `400 {"error":"invalid_request"}` is returned for malformed grants.
 * **Account**: `GET https://app.umeter.nl/api/customer` → `id` (account UUID),
-  `addresses[]` with `street`, `city`, and `eEan{ean, pricePeak, priceOffPeak, flatFee, peakHourEndsOn}`.
-  Unauthenticated it answers `401`.
+  `addresses[]` with `street`, `city`, and `eEan{ean, pricePeak, priceOffPeak, flatFee, peakHourEndsOn}`
+  plus `gEan{ean, status}` when the address has a gas meter — that second EAN is
+  what gas readings are polled with. Unauthenticated it answers `401`.
 * **Readings**: `GET https://app.umeter.nl/api/P4/{ean}/{from}/{to}?explain=false`
   with `yyyyMMdd` dates. Response: `beginReadings{r181,r182,r281,r282}` +
   `beginReadingsDate`, `aData[]` with `dateFrom`/`dateTo` (`YYYY-MM-DD HH:MM:SS`,
@@ -107,11 +113,15 @@ and its recorded fixtures:
   optional `temperature`, plus `sunInfo` and (when `explain=true`) a Dutch tariff
   breakdown (`Normaaltarief`, `Daltarief`, `Energiebelasting`, `btw`, …).
   Granularity depends on the span: ≤ 24 h → 15 minutes, 25 h–4 days → hourly,
-  ≥ 5 days → daily. This integration asks for 8 days, i.e. one value per day.
+  ≥ 5 days → daily. This integration asks for 8 days, i.e. one value per day for
+  electricity and usually one per day for gas.
+  The **same endpoint** serves gas when the gas EAN is passed: the counters become
+  `r180`, with `beginReadings`/`endReadings`/`aData[].usage` and hourly periods.
 * **Day requests**: `GET https://mp.umeter.nl/api/MP/LastDayRequests?eanId={ean}&number={n}`
   returns bookkeeping about the requests umeter.nl sent to the grid operator
-  (`requestLast.status`, `responseLast.status`, `queryDate`, …). Called
-  opportunistically and only used for gas detection; a failure never fails a poll.
+  (`requestLast.status`, `responseLast.status`, `queryDate`, …). Fetched for
+  completeness only — it does **not** drive any entity, and a failure never fails
+  a poll.
 
 ### Counter mapping
 
@@ -123,6 +133,7 @@ DSMR counters, as used by the API:
 | `r182` | 1.8.2 | electricity consumed, tariff 2 |
 | `r281` | 2.8.1 | electricity returned, tariff 1 |
 | `r282` | 2.8.2 | electricity returned, tariff 2 |
+| `r180` | 24.2.1 | gas consumed, m³ — gas metering point, hourly periods |
 
 Which of tariff 1/2 is peak is a property of the meter, not of the protocol.
 In the reference fixture (`p4data.json`) `r182` is the counter that moves
@@ -172,6 +183,11 @@ at all — it is simply incomplete, which is why gas was long assumed absent.
 missing from your address in the portal (Address → *Gas EAN*). Fix it there and
 reload the integration; no code change is involved.
 
+Confirmed on a live account since 0.2.0: the *Gas consumption* entity reports a
+real cumulative m³ reading whose diagnostics source is `p4:r180`, next to six
+unchanged electricity counters. Worth checking the entity's value against what the
+umeter.nl dashboard shows before you build anything on it.
+
 ## Tests
 
 ```bash
@@ -189,14 +205,20 @@ Home Assistant (`python -m pytest tests/test_client.py`).
 
 ## Limitations
 
-* Never executed against a real umeter.nl account — every value in this repo
-  comes from replayed fixtures and mocked responses. Field names, the exact
-  format of `beginReadingsDate`, and the behaviour for accounts with multiple
-  addresses are unverified.
+* Verified on one real Dutch residential account (electricity, gas). Accounts with
+  **multiple** addresses, multiple meters per address, a gas meter but no
+  electricity meter, or a non-residential connection are untested.
 * Only the **first** address with an EAN of an account is used.
 * Values lag behind reality: the grid operator delivers the readings, and
   umeter.nl imports them at most a few times per day.
-* Gas support is a heuristic and unverified (see above).
+* Gas is hourly at finest, so the 8-day window this integration requests comes
+  back as daily rows. It needs a gas EAN on the address: if you see gas on
+  umeter.nl but no gas entity appears, the gas EAN is missing from the address in
+  the portal (Address → *Gas EAN*) — reload after adding it.
+* Adding a gas EAN in the portal requires reloading the integration before the
+  entity appears; entities are only created at setup.
+* The tariff entities need `pricePeak`/`priceOffPeak` on the address, which the
+  verified account does not expose at all.
 * Reauthentication, token expiry (only `expires_in` and one retry on `401`),
   rate limits and server-side changes of the private API are all untested
   against the live service.
