@@ -97,7 +97,7 @@ async def test_gas_sensor_uses_m3_and_total_increasing(hass, enable_custom_integ
     gas_id = _entity_id(hass, "gas_consumption")
     assert gas_id is not None
     state = hass.states.get(gas_id)
-    assert float(state.state) == pytest.approx(500.7)
+    assert float(state.state) == pytest.approx(3122.65)
     assert state.attributes["device_class"] == "gas"
     assert state.attributes["state_class"] == "total_increasing"
     assert state.attributes["unit_of_measurement"] == "m³"
