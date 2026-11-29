@@ -35,6 +35,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
 
 from .client import ReadingPoint, UmeterSnapshot, reading_series
@@ -105,6 +106,23 @@ SERIES: tuple[SeriesSpec, ...] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class BackfillResult:
+    """What a backfill attempt did, and whether it found anything to attempt."""
+
+    imported: dict[str, int]
+    considered: int
+
+    @property
+    def did_work(self) -> bool:
+        """Whether series were actually examined, so the attempt can be recorded.
+
+        An install where no series could be examined should be retried on the next
+        start; one whose series were all already recorded is finished.
+        """
+        return self.considered > 0
+
+
 def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, Any]]:
     """Turn a reading series into hourly statistics rows, with a zero baseline.
 
@@ -142,7 +160,15 @@ def build_statistics_rows(points: tuple[ReadingPoint, ...]) -> list[dict[str, An
             # baseline's reading, so it simply stays out of the chart.
             continue
         rows.append({"start": bucket, "state": point.state, "sum": point.consumed})
-    return rows
+
+    # One row per UTC instant, keeping the later (more complete) reading: the API
+    # answers with daily periods across an 8-day window, but a shorter window comes
+    # back hourly or per 15 minutes, and across a DST fall-back two wall hours share
+    # one UTC instant. Duplicate starts would make the recorder reject the batch.
+    unique: dict[datetime, dict[str, Any]] = {}
+    for row in rows:
+        unique[dt_util.as_utc(row["start"])] = row
+    return list(unique.values())
 
 
 def find_entity_id(hass: HomeAssistant, entry: ConfigEntry, key: str) -> str | None:
@@ -172,12 +198,11 @@ async def _has_statistics(hass: HomeAssistant, statistic_id: str) -> bool:
 
 async def async_backfill_statistics(
     hass: HomeAssistant, entry: ConfigEntry, snapshot: UmeterSnapshot
-) -> dict[str, int]:
+) -> BackfillResult:
     """Import every returned period for each series that has no history yet.
 
-    Returns ``{statistic_id: rows_imported}``. Raises ``StatisticsUnavailable``
-    when the recorder cannot accept an import, so the caller can retry on a later
-    start rather than marking the work done.
+    Raises ``StatisticsUnavailable`` when the recorder cannot accept an import, so
+    the caller can retry on a later start rather than marking the work done.
     """
     try:
         recorder = get_instance(hass)
@@ -187,6 +212,7 @@ async def async_backfill_statistics(
         raise StatisticsUnavailable("recorder is not running")
 
     imported: dict[str, int] = {}
+    considered = 0
     for spec in SERIES:
         entity_id = find_entity_id(hass, entry, spec.key)
         if entity_id is None:
@@ -195,6 +221,7 @@ async def async_backfill_statistics(
         payload = snapshot.gas_payload if spec.gas else snapshot.electricity_payload
         if payload is None:
             continue
+        considered += 1
         points = reading_series(payload, spec.counters)
         rows = build_statistics_rows(points)
         if not rows:
@@ -225,4 +252,4 @@ async def async_backfill_statistics(
             points[-1].end.isoformat(),
         )
 
-    return imported
+    return BackfillResult(imported=imported, considered=considered)

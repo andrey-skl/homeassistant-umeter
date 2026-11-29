@@ -8,10 +8,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.components.recorder.statistics import get_last_statistics
+from homeassistant.util import dt as dt_util
 
 from custom_components.umeter import _async_backfill_once
 from custom_components.umeter.backfill import (
     SERIES,
+    BackfillResult,
     StatisticsUnavailable,
     async_backfill_statistics,
     build_statistics_rows,
@@ -132,8 +134,8 @@ def test_sub_hourly_periods_are_folded_into_their_hour() -> None:
     rows = build_statistics_rows(points)
 
     assert len(rows) < len(points) + 1, "periods must have been folded together"
-    hourly = [row["start"] for row in rows]
-    assert len(set(hourly)) == len(hourly)
+    hourly = [dt_util.as_utc(row["start"]) for row in rows]
+    assert len(set(hourly)) == len(hourly), "no two rows may share a UTC instant"
     # The last row carries the last period's cumulative values, whichever period
     # within that hour it was.
     assert rows[-1]["state"] == pytest.approx(points[-1].state)
@@ -212,10 +214,13 @@ async def test_series_that_already_have_rows_are_left_alone(
     await recorder_mock.async_block_till_done()
     before = await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption")
 
-    imported = await async_backfill_statistics(hass, entry, make_snapshot(with_gas=True))
+    result = await async_backfill_statistics(hass, entry, make_snapshot(with_gas=True))
     await recorder_mock.async_block_till_done()
 
-    assert imported == {}
+    # Every series already had rows, so nothing was written even though the attempt
+    # was meaningful.
+    assert result.imported == {}
+    assert result.did_work is True
     assert await _rows(hass, "sensor.umeter_nl_gouda_electricity_consumption") == before
 
 
@@ -240,3 +245,47 @@ async def test_unknown_series_key_is_skipped(hass, enable_custom_integrations) -
     entry = await _setup(hass, make_snapshot())
 
     assert find_entity_id(hass, entry, "not_a_sensor_key") is None
+
+
+async def test_a_no_op_attempt_is_not_recorded(hass, enable_custom_integrations) -> None:
+    """Nothing to examine must not count as done, or a backfill is lost forever."""
+    entry = await _setup(hass, make_snapshot())
+
+    nothing = BackfillResult(imported={}, considered=0)
+    with patch(
+        "custom_components.umeter.async_backfill_statistics",
+        AsyncMock(return_value=nothing),
+    ) as backfill:
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+
+    assert backfill.await_count == 2, "an empty attempt must be retried"
+
+
+async def test_an_unavailable_recorder_is_retried(hass, enable_custom_integrations) -> None:
+    """The marker has to stay unset when the recorder simply was not ready."""
+    entry = await _setup(hass, make_snapshot())
+
+    with patch(
+        "custom_components.umeter.async_backfill_statistics",
+        AsyncMock(side_effect=StatisticsUnavailable("not running")),
+    ) as backfill:
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+
+    assert backfill.await_count == 2
+
+
+async def test_a_completed_attempt_is_recorded(hass, enable_custom_integrations) -> None:
+    """Once it examined series, a restart must not repeat the work."""
+    entry = await _setup(hass, make_snapshot())
+
+    done = BackfillResult(imported={"sensor.x": 3}, considered=4)
+    with patch(
+        "custom_components.umeter.async_backfill_statistics",
+        AsyncMock(return_value=done),
+    ) as backfill:
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+        await _async_backfill_once(hass, entry, entry.runtime_data)
+
+    assert backfill.await_count == 1, "the store marker must stop a second attempt"

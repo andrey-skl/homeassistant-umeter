@@ -69,7 +69,7 @@ async def _async_backfill_once(
         if snapshot is None:
             return
 
-        imported = await async_backfill_statistics(hass, entry, snapshot)
+        result = await async_backfill_statistics(hass, entry, snapshot)
     except StatisticsUnavailable as err:
         # Leave the marker unset so a later start tries again.
         _LOGGER.debug("skipping statistics backfill for now: %s", err)
@@ -78,7 +78,15 @@ async def _async_backfill_once(
         _LOGGER.exception("unexpected error while backfilling statistics")
         return
 
-    await store.async_save({"statistics_backfilled": True, "imported": imported})
+    if not result.did_work:
+        # Nothing to examine, so nothing was decided: try again next start rather
+        # than recording an attempt that never happened.
+        _LOGGER.debug("no umeter series to examine yet, will retry on next start")
+        return
+
+    await store.async_save(
+        {"statistics_backfilled": True, "imported": result.imported}
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: UmeterConfigEntry) -> bool:
